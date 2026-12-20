@@ -22,7 +22,7 @@ Inspired by [karpathy/llm.c](https://github.com/karpathy/llm.c), this project br
 ### 1. Build
 
 ```bash
-make
+make                # macOS uses Apple Accelerate automatically; on Linux use `make USE_OPENBLAS=1`
 ```
 
 ### 2. Train on the Sample Text

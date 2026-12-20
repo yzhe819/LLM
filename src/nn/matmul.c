@@ -1,9 +1,13 @@
 #include "layers.h"
 #include <stddef.h>
 
-#ifdef USE_ACCELERATE
+#if defined(USE_ACCELERATE)
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#define LLM_USE_CBLAS 1
+#elif defined(USE_OPENBLAS)
+#include <cblas.h>
+#define LLM_USE_CBLAS 1
 #endif
 
 /*
@@ -19,15 +23,17 @@
  *   out    : (M, OC)
  *
  * Build modes:
- *   - Default on macOS (`USE_ACCELERATE=1`): calls Apple Accelerate cblas_sgemm
- *     for massive multi-core / AMX speedup on Apple Silicon.
- *   - Pure C reference (`USE_ACCELERATE=0`): crystal-clear textbook C loops.
- * Both backends produce mathematically identical results (verified in tests/).
+ *   - macOS (`USE_ACCELERATE=1`): Apple Accelerate cblas_sgemm
+ *   - Linux (`USE_OPENBLAS=1`)  : OpenBLAS cblas_sgemm
+ *   - Portable pure C11         : textbook C loops (all flags 0)
+ * All backends produce mathematically identical results (verified in tests/).
  */
 
 const char *matmul_backend_name(void) {
-#ifdef USE_ACCELERATE
+#if defined(USE_ACCELERATE)
     return "Apple Accelerate BLAS (cblas_sgemm)";
+#elif defined(USE_OPENBLAS)
+    return "OpenBLAS (cblas_sgemm)";
 #else
     return "Pure C11 Reference";
 #endif
@@ -37,7 +43,7 @@ void matmul_forward(float *out, const float *inp, const float *weight, const flo
                     int B, int T, int C, int OC) {
     int M = B * T;
 
-#ifdef USE_ACCELERATE
+#ifdef LLM_USE_CBLAS
     /* out (M x OC) = inp (M x C) * weight^T (C x OC) */
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                 M, OC, C,
@@ -79,7 +85,7 @@ void matmul_backward(float *dinp, float *dweight, float *dbias,
      */
     int M = B * T;
 
-#ifdef USE_ACCELERATE
+#ifdef LLM_USE_CBLAS
     /* 1. Gradient w.r.t. input: dinp += dout * weight */
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
                 M, C, OC,

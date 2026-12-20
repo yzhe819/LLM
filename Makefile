@@ -7,12 +7,16 @@ WARN_FLAGS := \
 BASE_FLAGS := -std=c11 $(WARN_FLAGS) -Iinclude
 LDFLAGS    := -lm
 
-# Automatically enable Apple Accelerate BLAS on macOS unless USE_ACCELERATE=0
+# Automatically enable Apple Accelerate BLAS on macOS unless overridden
 UNAME_S        := $(shell uname -s)
-USE_ACCELERATE ?= $(if $(filter Darwin,$(UNAME_S)),1,0)
+USE_OPENBLAS   ?= 0
+USE_ACCELERATE ?= $(if $(filter 1,$(USE_OPENBLAS)),0,$(if $(filter Darwin,$(UNAME_S)),1,0))
 USE_THREADS    ?= 1
 
-ifeq ($(USE_ACCELERATE),1)
+ifeq ($(USE_OPENBLAS),1)
+	BASE_FLAGS += -DUSE_OPENBLAS
+	LDFLAGS    += -lopenblas
+else ifeq ($(USE_ACCELERATE),1)
 	BASE_FLAGS += -DUSE_ACCELERATE
 	LDFLAGS    += -framework Accelerate
 endif
@@ -105,7 +109,7 @@ all: $(TARGET)
 
 pure:
 	$(MAKE) clean
-	$(MAKE) USE_ACCELERATE=0 USE_THREADS=0 all
+	$(MAKE) USE_ACCELERATE=0 USE_OPENBLAS=0 USE_THREADS=0 all
 
 $(TEST_DIR) $(COV_DIR) $(SAN_DIR):
 	@mkdir -p $@
@@ -124,7 +128,7 @@ $(UNITY_OBJ): tests/unity/unity.c tests/unity/unity.h
 
 $(TARGET): $(CORE_OBJS) $(MAIN_OBJ)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
-	@echo "Built ./$(TARGET) (USE_ACCELERATE=$(USE_ACCELERATE), USE_THREADS=$(USE_THREADS))"
+	@echo "Built ./$(TARGET) (USE_ACCELERATE=$(USE_ACCELERATE), USE_OPENBLAS=$(USE_OPENBLAS), USE_THREADS=$(USE_THREADS))"
 
 $(TEST_DIR)/test_%: tests/unit/test_%.c $(CORE_OBJS) $(UNITY_OBJ) | $(TEST_DIR)
 	$(CC) $(TEST_CFLAGS) $< $(CORE_OBJS) $(UNITY_OBJ) -o $@ $(LDFLAGS)

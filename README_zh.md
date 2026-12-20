@@ -22,7 +22,7 @@
 ### 1. 编译
 
 ```bash
-make
+make                # macOS 自动启用 Accelerate 加速；Linux 可使用 `make USE_OPENBLAS=1`
 ```
 
 ### 2. 用自带示例文本开始训练

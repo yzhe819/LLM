@@ -14,12 +14,18 @@ jobs:
         cc: [gcc, clang]
     steps:
       - uses: actions/checkout@v4
+      - name: Install OpenBLAS
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
       - name: Build & test (multi-threaded)
         run: make CC=${{ matrix.cc }} test
+      - name: Build & test (OpenBLAS + pthreads)
+        run: |
+          make clean
+          make CC=${{ matrix.cc }} USE_OPENBLAS=1 test-c test-parity
       - name: Build & test (pure single-threaded C11)
         run: |
           make clean
-          make CC=${{ matrix.cc }} USE_ACCELERATE=0 USE_THREADS=0 test-c test-parity
+          make CC=${{ matrix.cc }} USE_ACCELERATE=0 USE_OPENBLAS=0 USE_THREADS=0 test-c test-parity
       - name: Run AddressSanitizer + UndefinedBehaviorSanitizer
         run: make CC=${{ matrix.cc }} sanitize
 

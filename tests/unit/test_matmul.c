@@ -11,10 +11,16 @@ static float dot_loss(const float *out, const float *dout, int n) {
     return s;
 }
 
-static void test_matmul_backend_name_non_empty(void) {
+static void test_matmul_backend_name_matches_build_mode(void) {
     const char *name = matmul_backend_name();
     TEST_ASSERT_NOT_NULL(name);
-    TEST_ASSERT_GREATER_THAN(0U, strlen(name));
+#if defined(USE_ACCELERATE)
+    TEST_ASSERT_EQUAL_STRING("Apple Accelerate BLAS (cblas_sgemm)", name);
+#elif defined(USE_OPENBLAS)
+    TEST_ASSERT_EQUAL_STRING("OpenBLAS (cblas_sgemm)", name);
+#else
+    TEST_ASSERT_EQUAL_STRING("Pure C11 Reference", name);
+#endif
 }
 
 static void test_matmul_forward_with_and_without_bias(void) {
@@ -107,7 +113,7 @@ static void test_matmul_backward_matches_finite_differences(void) {
 
 int main(void) {
     UNITY_BEGIN();
-    RUN_TEST(test_matmul_backend_name_non_empty);
+    RUN_TEST(test_matmul_backend_name_matches_build_mode);
     RUN_TEST(test_matmul_forward_with_and_without_bias);
     RUN_TEST(test_matmul_backward_matches_finite_differences);
     return UNITY_END();
