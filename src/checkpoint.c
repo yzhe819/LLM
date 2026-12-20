@@ -23,6 +23,8 @@ typedef struct {
     uint64_t data_pos;
 } CkptMeta;
 
+_Static_assert(sizeof(CkptMeta) == LLM_CKPT_META_BYTES, "CkptMeta ABI layout changed");
+
 static GPT2Config config_from_header(const int32_t h[LLM_HEADER_INTS], int padded_available) {
     GPT2Config cfg = {
         .max_seq_len       = h[HDR_MAX_SEQ_LEN],
@@ -84,7 +86,12 @@ static int atomic_finish(FILE *fp, const char *tmp_path, const char *final_path,
         remove(tmp_path);
         return -1;
     }
-    (void)fsync(fileno(fp));
+    if (fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS && errno != ENOTSUP) {
+        fprintf(stderr, "[ERROR] fsync failed for '%s': %s\n", tmp_path, strerror(errno));
+        fclose(fp);
+        remove(tmp_path);
+        return -1;
+    }
     if (fclose(fp) != 0 || rename(tmp_path, final_path) != 0) {
         fprintf(stderr, "[ERROR] Atomic commit failed for '%s': %s\n", final_path, strerror(errno));
         remove(tmp_path);

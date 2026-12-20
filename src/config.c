@@ -1,4 +1,5 @@
 #include "config.h"
+#include "utils.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -144,6 +145,13 @@ int config_load_file(const char *filepath, GPT2Config *model, TrainConfig *train
 
     while (fgets(line, sizeof(line), fp) != NULL) {
         line_no++;
+        size_t raw_len = strlen(line);
+        if (raw_len == sizeof(line) - 1 && line[raw_len - 1] != '\n' && !feof(fp)) {
+            fprintf(stderr, "[ERROR] %s:%d: line exceeds max length (%d)\n",
+                    filepath, line_no, LLM_MAX_CONFIG_LINE_LEN - 1);
+            fclose(fp);
+            return -1;
+        }
         char *comment = strchr(line, '#');
         if (comment) *comment = '\0';
 
@@ -163,11 +171,18 @@ int config_load_file(const char *filepath, GPT2Config *model, TrainConfig *train
         int found = 0;
         for (int i = 0; i < n_entries; i++) {
             if (strcmp(key, table[i].key) != 0) continue;
+            int rc = 0;
             switch (table[i].kind) {
-                case CFG_INT:   *(int *)table[i].dst = atoi(val); break;
-                case CFG_FLOAT: *(float *)table[i].dst = (float)atof(val); break;
-                case CFG_U64:   *(uint64_t *)table[i].dst = (uint64_t)strtoull(val, NULL, 10); break;
-                case CFG_STR:   snprintf((char *)table[i].dst, table[i].dst_size, "%s", val); break;
+                case CFG_INT:   rc = llm_parse_int(val, (int *)table[i].dst); break;
+                case CFG_FLOAT: rc = llm_parse_float(val, (float *)table[i].dst); break;
+                case CFG_U64:   rc = llm_parse_u64(val, (uint64_t *)table[i].dst); break;
+                case CFG_STR:   rc = llm_copy_str((char *)table[i].dst, table[i].dst_size, val); break;
+            }
+            if (rc != 0) {
+                fprintf(stderr, "[ERROR] %s:%d: invalid value '%s' for key '%s'\n",
+                        filepath, line_no, val, key);
+                fclose(fp);
+                return -1;
             }
             if (strcmp(key, "vocab_size") == 0) vocab_updated = 1;
             if (strcmp(key, "seed") == 0) s->seed = t->seed;

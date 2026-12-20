@@ -127,6 +127,37 @@ static void test_prng_determinism_and_distributions(void) {
     TEST_ASSERT_FLOAT_WITHIN(0.05f, 1.0f, (float)std);
 }
 
+static void test_strict_parsers_and_copy_str(void) {
+    int iv = 0;
+    TEST_ASSERT_EQUAL_INT(0,  llm_parse_int("42", &iv));
+    TEST_ASSERT_EQUAL_INT(42, iv);
+    TEST_ASSERT_EQUAL_INT(0,  llm_parse_int("-7", &iv));
+    TEST_ASSERT_EQUAL_INT(-7, iv);
+    TEST_ASSERT_EQUAL_INT(-1, llm_parse_int("4x", &iv));
+    TEST_ASSERT_EQUAL_INT(-1, llm_parse_int("abc", &iv));
+    TEST_ASSERT_EQUAL_INT(-1, llm_parse_int("", &iv));
+    TEST_ASSERT_EQUAL_INT(-1, llm_parse_int("99999999999999999999", &iv));
+
+    float fv = 0.0f;
+    TEST_ASSERT_EQUAL_INT(0,  llm_parse_float("3e-4", &fv));
+    TEST_ASSERT_FLOAT_WITHIN(1e-7f, 3e-4f, fv);
+    TEST_ASSERT_EQUAL_INT(-1, llm_parse_float("1.5abc", &fv));
+    TEST_ASSERT_EQUAL_INT(-1, llm_parse_float("nan", &fv));
+    TEST_ASSERT_EQUAL_INT(-1, llm_parse_float("inf", &fv));
+
+    uint64_t uv = 0;
+    TEST_ASSERT_EQUAL_INT(0, llm_parse_u64("1337", &uv));
+    TEST_ASSERT_EQUAL_UINT64(1337ULL, uv);
+    TEST_ASSERT_EQUAL_INT(-1, llm_parse_u64("-1", &uv));
+    TEST_ASSERT_EQUAL_INT(-1, llm_parse_u64("12abc", &uv));
+
+    char buf[5];
+    TEST_ASSERT_EQUAL_INT(0,  llm_copy_str(buf, sizeof(buf), "abcd"));
+    TEST_ASSERT_EQUAL_STRING("abcd", buf);
+    TEST_ASSERT_EQUAL_INT(-1, llm_copy_str(buf, sizeof(buf), "abcde"));
+    TEST_ASSERT_EQUAL_INT(-1, llm_copy_str(NULL, 5, "a"));
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_malloc_and_calloc_check);
@@ -134,5 +165,6 @@ int main(void) {
     RUN_TEST(test_file_exists_and_ensure_parent_dir);
     RUN_TEST(test_time_sec_is_monotonic);
     RUN_TEST(test_prng_determinism_and_distributions);
+    RUN_TEST(test_strict_parsers_and_copy_str);
     return UNITY_END();
 }

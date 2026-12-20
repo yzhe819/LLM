@@ -70,14 +70,16 @@ void gpt2_ensure_optimizer_state(GPT2 *model);
  * Run forward pass on inputs[B * T].
  * If targets != NULL (shape B * T), also computes softmax probs and mean_loss.
  * If targets == NULL (inference), computes logits only (fast).
+ * Returns 0 on success, -1 on invalid model state, dimensions, or out-of-range tokens.
  */
-void gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int T);
+int  gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int T);
 
 /* Zero all parameter gradients (call before each backward pass / accumulation). */
 void gpt2_zero_grad(GPT2 *model);
 
-/* Run backward pass using cached activations & targets from gpt2_forward(). */
-void gpt2_backward(GPT2 *model);
+/* Run backward pass using cached activations & targets from gpt2_forward().
+ * Returns 0 on success, -1 if gpt2_forward() was not run with targets. */
+int  gpt2_backward(GPT2 *model);
 
 /* Print a clean human-readable summary of model architecture and memory usage. */
 void gpt2_print_summary(const GPT2 *model);

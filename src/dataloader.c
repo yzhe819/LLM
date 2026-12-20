@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "dataloader.h"
 #include "utils.h"
 
@@ -21,18 +23,21 @@ int dataloader_init(DataLoader *loader, const char *filepath, int B, int T) {
         return -1;
     }
 
-    if (fseek(fp, 0, SEEK_END) != 0) {
+    if (fseeko(fp, 0, SEEK_END) != 0) {
         fclose(fp);
         return -1;
     }
-    long file_bytes_signed = ftell(fp);
+    off_t file_bytes_signed = ftello(fp);
     if (file_bytes_signed <= 0) {
         fprintf(stderr, "[ERROR] Dataset file '%s' is empty.\n", filepath);
         fclose(fp);
         return -1;
     }
     size_t file_bytes = (size_t)file_bytes_signed;
-    fseek(fp, 0, SEEK_SET);
+    if (fseeko(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return -1;
+    }
 
     /* Default to raw uint16 stream unless a valid llm.c shard header is present */
     size_t data_offset = 0;
@@ -45,6 +50,12 @@ int dataloader_init(DataLoader *loader, const char *filepath, int B, int T) {
             if (header[HDR_VERSION] != LLMC_DATA_VERSION) {
                 fprintf(stderr, "[ERROR] Unsupported dataset version %d in '%s' (expected %d).\n",
                         header[HDR_VERSION], filepath, LLMC_DATA_VERSION);
+                fclose(fp);
+                return -1;
+            }
+            if (header[HDR_DATA_NUM_TOKENS] <= 0) {
+                fprintf(stderr, "[ERROR] Invalid token count %d in '%s'.\n",
+                        header[HDR_DATA_NUM_TOKENS], filepath);
                 fclose(fp);
                 return -1;
             }
@@ -93,7 +104,7 @@ void dataloader_seek(DataLoader *loader, size_t token_pos) {
         token_pos = 0;
     }
     loader->current_pos = token_pos;
-    FSEEK_CHECK(loader->file, (long)(loader->data_offset + token_pos * sizeof(uint16_t)), SEEK_SET);
+    FSEEK_CHECK(loader->file, (off_t)(loader->data_offset + token_pos * sizeof(uint16_t)), SEEK_SET);
 }
 
 void dataloader_next_batch(DataLoader *loader) {

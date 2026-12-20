@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import urllib.request
 
 from bpe_tokenizer import ByteTokenizer, GPT2BPETokenizer
 from constants import (
@@ -29,6 +28,7 @@ from constants import (
     MIN_SPLIT_TOKENS,
     TINY_SHAKESPEARE_URL,
 )
+from import_online_model import download_file
 from llmc_format import write_llmc_dataset
 
 
@@ -71,9 +71,7 @@ def main() -> int:
 
     if args.download_shakespeare:
         input_path = os.path.join(args.out_dir, "tiny_shakespeare.txt")
-        if not os.path.isfile(input_path):
-            print(f"[DOWN]  Downloading Tiny Shakespeare -> {input_path}")
-            urllib.request.urlretrieve(TINY_SHAKESPEARE_URL, input_path)
+        download_file(TINY_SHAKESPEARE_URL, input_path)
     else:
         input_path = args.input
 

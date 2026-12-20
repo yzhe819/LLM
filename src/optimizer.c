@@ -58,35 +58,52 @@ float optimizer_clip_grad_norm(GPT2 *model, float max_grad_norm) {
     return total_norm;
 }
 
+/* Apply weight decay only to 2D matrices/embeddings (not 1D LayerNorm scales or biases). */
+static const int PARAM_DECAY_MASK[NUM_PARAMETER_TENSORS] = {
+    1, 1, /* wte, wpe           */
+    0, 0, /* ln1w, ln1b         */
+    1, 0, /* qkvw, qkvb         */
+    1, 0, /* attprojw, attprojb */
+    0, 0, /* ln2w, ln2b         */
+    1, 0, /* fcw, fcb           */
+    1, 0, /* fcprojw, fcprojb   */
+    0, 0  /* lnfw, lnfb         */
+};
+
 void optimizer_adamw_step(GPT2 *model, float learning_rate,
                           float beta1, float beta2, float eps,
                           float weight_decay, int step) {
+    if (!model || !model->grads_memory) return;
+    if (step < 1) step = 1;
+
     gpt2_ensure_optimizer_state(model);
 
     float bias_correction1 = 1.0f - powf(beta1, (float)step);
     float bias_correction2 = 1.0f - powf(beta2, (float)step);
 
-    float *params = model->params_memory;
-    const float *grads = model->grads_memory;
-    float *m_buf  = model->m_memory;
-    float *v_buf  = model->v_memory;
-    size_t N      = model->num_parameters;
+    float       *params = model->params_memory;
+    const float *grads  = model->grads_memory;
+    float       *m_buf  = model->m_memory;
+    float       *v_buf  = model->v_memory;
 
-    for (size_t i = 0; i < N; i++) {
-        float p = params[i];
-        float g = grads[i];
+    size_t offset = 0;
+    for (int t = 0; t < NUM_PARAMETER_TENSORS; t++) {
+        size_t len = model->param_sizes[t];
+        float wd = PARAM_DECAY_MASK[t] ? weight_decay : 0.0f;
 
-        /* Exponential moving averages of gradient and squared gradient */
-        float m = beta1 * m_buf[i] + (1.0f - beta1) * g;
-        float v = beta2 * v_buf[i] + (1.0f - beta2) * g * g;
-        m_buf[i] = m;
-        v_buf[i] = v;
+        for (size_t i = offset; i < offset + len; i++) {
+            float p = params[i];
+            float g = grads[i];
 
-        /* Bias-corrected moments */
-        float m_hat = m / bias_correction1;
-        float v_hat = v / bias_correction2;
+            float m = beta1 * m_buf[i] + (1.0f - beta1) * g;
+            float v = beta2 * v_buf[i] + (1.0f - beta2) * g * g;
+            m_buf[i] = m;
+            v_buf[i] = v;
 
-        /* Decoupled weight decay + adaptive step */
-        params[i] = p - learning_rate * (m_hat / (sqrtf(v_hat) + eps) + weight_decay * p);
+            float m_hat = m / bias_correction1;
+            float v_hat = v / bias_correction2;
+            params[i] = p - learning_rate * (m_hat / (sqrtf(v_hat) + eps) + wd * p);
+        }
+        offset += len;
     }
 }

@@ -117,8 +117,17 @@ static void test_forward_inference_training_and_dynamic_resize(void) {
     TEST_ASSERT_EQUAL_INT(3, model.seq_len);
 
     /* Switch back to (B=2, T=5) */
-    gpt2_forward(&model, inp1, tgt1, 2, 5);
+    TEST_ASSERT_EQUAL_INT(0, gpt2_forward(&model, inp1, tgt1, 2, 5));
     TEST_ASSERT_GREATER_THAN(0.0f, model.mean_loss);
+
+    /* Error returns (never exit) on invalid dimensions, out-of-range tokens, or backward without targets */
+    int bad_tok[3] = {0, 999, 1};
+    TEST_ASSERT_EQUAL_INT(-1, gpt2_forward(&model, bad_tok, NULL, 1, 3));
+    TEST_ASSERT_EQUAL_INT(-1, gpt2_forward(&model, inp2, NULL, 0, 3));
+    TEST_ASSERT_EQUAL_INT(-1, gpt2_forward(&model, inp2, NULL, 1, 999));
+    TEST_ASSERT_EQUAL_INT(-1, gpt2_forward(NULL, inp2, NULL, 1, 3));
+    TEST_ASSERT_EQUAL_INT(0,  gpt2_forward(&model, inp2, NULL, 1, 3));
+    TEST_ASSERT_EQUAL_INT(-1, gpt2_backward(&model)); /* mean_loss < 0 after inference */
 
     gpt2_free(&model);
 }

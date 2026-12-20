@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "utils.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,7 +120,10 @@ int cli_parse(int argc, char **argv, CLIOptions *opts) {
             fprintf(stderr, "[ERROR] Usage: %s inspect <model.bin | checkpoint.ckpt>\n", argv[0]);
             return -1;
         }
-        snprintf(opts->paths.model_path, sizeof(opts->paths.model_path), "%s", argv[2]);
+        if (llm_copy_str(opts->paths.model_path, sizeof(opts->paths.model_path), argv[2]) != 0) {
+            fprintf(stderr, "[ERROR] Path too long: '%s'\n", argv[2]);
+            return -1;
+        }
         return 0;
     } else if (argv[1][0] != '-') {
         fprintf(stderr, "[ERROR] Unknown command '%s'. Expected train, generate, or inspect.\n", argv[1]);
@@ -133,7 +137,10 @@ int cli_parse(int argc, char **argv, CLIOptions *opts) {
                 fprintf(stderr, "[ERROR] Missing value after '--config'.\n");
                 return -1;
             }
-            snprintf(opts->config_path, sizeof(opts->config_path), "%s", argv[++i]);
+            if (llm_copy_str(opts->config_path, sizeof(opts->config_path), argv[++i]) != 0) {
+                fprintf(stderr, "[ERROR] Config path too long.\n");
+                return -1;
+            }
             if (config_load_file(opts->config_path, &opts->model_cfg,
                                  &opts->train_cfg, &opts->sample_cfg, &opts->paths) != 0) {
                 return -1;
@@ -197,16 +204,24 @@ int cli_parse(int argc, char **argv, CLIOptions *opts) {
                 return -1;
             }
             const char *val = argv[++i];
+            int rc = 0;
             switch (specs[s].kind) {
-                case OPT_STR:   snprintf((char *)specs[s].dst, specs[s].dst_size, "%s", val); break;
-                case OPT_INT:   *(int *)specs[s].dst = atoi(val); break;
-                case OPT_FLOAT: *(float *)specs[s].dst = (float)atof(val); break;
+                case OPT_STR:   rc = llm_copy_str((char *)specs[s].dst, specs[s].dst_size, val); break;
+                case OPT_INT:   rc = llm_parse_int(val, (int *)specs[s].dst); break;
+                case OPT_FLOAT: rc = llm_parse_float(val, (float *)specs[s].dst); break;
                 case OPT_SEED: {
-                    uint64_t seed = (uint64_t)strtoull(val, NULL, 10);
-                    opts->train_cfg.seed  = seed;
-                    opts->sample_cfg.seed = seed;
+                    uint64_t seed = 0;
+                    rc = llm_parse_u64(val, &seed);
+                    if (rc == 0) {
+                        opts->train_cfg.seed  = seed;
+                        opts->sample_cfg.seed = seed;
+                    }
                     break;
                 }
+            }
+            if (rc != 0) {
+                fprintf(stderr, "[ERROR] Invalid value '%s' for option '%s'.\n", val, arg);
+                return -1;
             }
             if (strcmp(arg, "--vocab-size") == 0) vocab_explicit = 1;
             matched = 1;

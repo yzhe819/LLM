@@ -26,8 +26,10 @@ static float evaluate_validation(GPT2 *model, DataLoader *val_loader, int val_ba
     float sum = 0.0f;
     for (int i = 0; i < batches; i++) {
         dataloader_next_batch(val_loader);
-        gpt2_forward(model, val_loader->inputs, val_loader->targets,
-                     val_loader->batch_size, val_loader->seq_len);
+        if (gpt2_forward(model, val_loader->inputs, val_loader->targets,
+                         val_loader->batch_size, val_loader->seq_len) != 0) {
+            return -1.0f;
+        }
         sum += model->mean_loss;
     }
     return sum / (float)batches;
@@ -67,7 +69,8 @@ static int load_model_for_training(const CLIOptions *opts, GPT2 *model, Training
 }
 
 static void save_final_outputs(const CLIOptions *opts, const GPT2 *model,
-                               const TrainingState *state, int stopped_early) {
+                               const TrainingState *state, int stopped_early,
+                               int last_saved_step) {
     printf("------------------------------------------------------------------------\n");
     if (stopped_early) {
         printf("[STOP] Gracefully stopped at step %d (reason: %s).\n",
@@ -77,18 +80,22 @@ static void save_final_outputs(const CLIOptions *opts, const GPT2 *model,
                state->step, state->last_loss);
     }
 
-    if (checkpoint_save_training(model, state, opts->paths.checkpoint_path) == 0) {
-        printf("[SAVE] Resumable checkpoint saved cleanly -> %s\n", opts->paths.checkpoint_path);
-        if (stopped_early) {
-            int next_target = (opts->train_cfg.max_steps > state->step)
-                            ? opts->train_cfg.max_steps
-                            : (state->step + LLM_RESUME_HINT_EXTRA_STEPS);
-            printf("[TIP]  Resume anytime with:\n"
-                   "       ./llm train --resume %s --train-data %s --steps %d\n",
-                   opts->paths.checkpoint_path, opts->paths.train_data_path, next_target);
+    int ckpt_ok = 1;
+    if (state->step != last_saved_step) {
+        ckpt_ok = (checkpoint_save_training(model, state, opts->paths.checkpoint_path) == 0);
+        if (ckpt_ok) {
+            printf("[SAVE] Resumable checkpoint saved cleanly -> %s\n", opts->paths.checkpoint_path);
+        } else {
+            fprintf(stderr, "[ERROR] Failed to save checkpoint to '%s'!\n", opts->paths.checkpoint_path);
         }
-    } else {
-        fprintf(stderr, "[ERROR] Failed to save checkpoint to '%s'!\n", opts->paths.checkpoint_path);
+    }
+    if (ckpt_ok && stopped_early) {
+        int next_target = (opts->train_cfg.max_steps > state->step)
+                        ? opts->train_cfg.max_steps
+                        : (state->step + LLM_RESUME_HINT_EXTRA_STEPS);
+        printf("[TIP]  Resume anytime with:\n"
+               "       ./llm train --resume %s --train-data %s --steps %d\n",
+               opts->paths.checkpoint_path, opts->paths.train_data_path, next_target);
     }
 
     if (opts->paths.export_path[0] != '\0' &&
@@ -188,6 +195,8 @@ static int run_train_mode(const CLIOptions *opts) {
 
     const TrainConfig *tc = &opts->train_cfg;
     int stopped_early = 0;
+    int last_saved_step = -1;
+    int exit_code = EXIT_SUCCESS;
 
     while (tc->max_steps == 0 || state.step < tc->max_steps) {
         if (signal_stop_requested()) {
@@ -200,6 +209,10 @@ static int run_train_mode(const CLIOptions *opts) {
 
         if (has_val && tc->val_every > 0 && (state.step == 0 || state.step % tc->val_every == 0)) {
             float vloss = evaluate_validation(&model, &val_loader, tc->val_batches);
+            if (vloss < 0.0f) {
+                exit_code = EXIT_FAILURE;
+                break;
+            }
             printf("[VAL]  step %5d | val_loss %.6f\n", state.step, vloss);
             fflush(stdout);
         }
@@ -207,15 +220,23 @@ static int run_train_mode(const CLIOptions *opts) {
         if (tc->sample_every > 0 && state.step > 0 && state.step % tc->sample_every == 0) {
             SampleConfig sc = opts->sample_cfg;
             sc.max_new_tokens = tc->sample_tokens;
+            /* Advance state.rng_state so each periodic sample uses a fresh seed */
+            (void)llm_rand_u32(&state.rng_state);
             sc.seed = state.rng_state;
             printf("[SAMPLE step %d] ", state.step);
             sampler_generate(&model, tok.init_ok ? &tok : NULL, NULL, 0, &sc);
         }
 
         dataloader_next_batch(&train_loader);
-        gpt2_forward(&model, train_loader.inputs, train_loader.targets, B, T);
+        if (gpt2_forward(&model, train_loader.inputs, train_loader.targets, B, T) != 0) {
+            exit_code = EXIT_FAILURE;
+            break;
+        }
         gpt2_zero_grad(&model);
-        gpt2_backward(&model);
+        if (gpt2_backward(&model) != 0) {
+            exit_code = EXIT_FAILURE;
+            break;
+        }
 
         float grad_norm = optimizer_clip_grad_norm(&model, tc->max_grad_norm);
         float lr = optimizer_get_lr(tc, next_step);
@@ -233,6 +254,7 @@ static int run_train_mode(const CLIOptions *opts) {
 
         if (tc->save_every > 0 && state.step % tc->save_every == 0) {
             if (checkpoint_save_training(&model, &state, opts->paths.checkpoint_path) == 0) {
+                last_saved_step = state.step;
                 printf("[SAVE] Auto-saved checkpoint at step %d -> %s\n",
                        state.step, opts->paths.checkpoint_path);
                 fflush(stdout);
@@ -245,14 +267,16 @@ static int run_train_mode(const CLIOptions *opts) {
         }
     }
 
-    save_final_outputs(opts, &model, &state, stopped_early);
+    if (exit_code == EXIT_SUCCESS) {
+        save_final_outputs(opts, &model, &state, stopped_early, last_saved_step);
+    }
     signal_cleanup_stop_file();
 
     tokenizer_free(&tok);
     if (has_val) dataloader_free(&val_loader);
     dataloader_free(&train_loader);
     gpt2_free(&model);
-    return EXIT_SUCCESS;
+    return exit_code;
 }
 
 int llm_run(int argc, char **argv) {

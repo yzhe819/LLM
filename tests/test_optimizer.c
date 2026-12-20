@@ -107,6 +107,16 @@ static void test_optimizer_adamw_step_matches_analytical_formula(void) {
 
     TEST_ASSERT_FLOAT_WITHIN(1e-6f, exp_p2, model.params_memory[0]);
 
+    /* 1D LayerNorm weights (ln1w) must NOT receive weight decay! */
+    model.params.ln1w[0] = 1.0f;
+    model.grads.ln1w[0]  = 0.0f;
+    optimizer_adamw_step(&model, lr, b1, b2, eps, 0.5f, 3);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 1.0f, model.params.ln1w[0]);
+
+    /* step <= 0 guard must not produce NaN */
+    optimizer_adamw_step(&model, lr, b1, b2, eps, wd, 0);
+    TEST_ASSERT_FLOAT_IS_FINITE(model.params_memory[0]);
+
     gpt2_free(&model);
 }
 

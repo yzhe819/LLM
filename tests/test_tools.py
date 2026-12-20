@@ -167,6 +167,14 @@ class TestSafetensorsReader(unittest.TestCase):
             self.assertEqual(len(arr), 260 * 16)
             with self.assertRaises(KeyError):
                 reader.resolve_gpt2_key("nonexistent.weight")
+            reader.close()
+
+            # Reject path traversal in model.safetensors.index.json
+            bad_idx = os.path.join(tmp, "bad.index.json")
+            with open(bad_idx, "w", encoding="utf-8") as fp:
+                json.dump({"weight_map": {"wte.weight": "../../etc/passwd"}}, fp)
+            with self.assertRaises(ValueError):
+                safetensors_reader.SafetensorsReader.from_path(bad_idx)
 
 
 class TestTokenizers(unittest.TestCase):

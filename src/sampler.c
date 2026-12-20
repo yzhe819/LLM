@@ -128,7 +128,7 @@ void sampler_generate(GPT2 *model, const Tokenizer *tok,
             break;
         }
 
-        gpt2_forward(model, ctx, NULL, 1, ctx_len);
+        if (gpt2_forward(model, ctx, NULL, 1, ctx_len) != 0) break;
         const float *last_logits = model->acts.logits + (size_t)(ctx_len - 1) * Vp;
         int next_token = sampler_sample_token(last_logits, V, cfg, &rng);
 

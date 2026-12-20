@@ -14,6 +14,11 @@ endif
 CFLAGS      := $(BASE_FLAGS) -O3
 TEST_CFLAGS := $(CFLAGS) -Itests/unity
 COV_CFLAGS  := $(BASE_FLAGS) -O0 -g -Itests/unity -fprofile-instr-generate -fcoverage-mapping
+# On macOS, default to UBSan + macOS GuardEdges/MallocScribble (use `make asan` for full ASan)
+SAN_FLAGS   ?= $(if $(filter Darwin,$(UNAME_S)),-fsanitize=undefined -fno-sanitize-recover=all,-fsanitize=address,undefined -fno-sanitize-recover=all)
+SAN_ENV     := $(if $(filter Darwin,$(UNAME_S)),MallocScribble=1 MallocGuardEdges=1,)
+SAN_CFLAGS  := $(BASE_FLAGS) -O1 -g -Itests/unity $(SAN_FLAGS) -fno-omit-frame-pointer
+SAN_LDFLAGS := $(LDFLAGS) $(SAN_FLAGS)
 
 CORE_SRCS := \
     src/config.c src/utils.c src/tensor.c \
@@ -32,6 +37,7 @@ UNITY_TESTS := \
 BUILD_DIR    := build
 TEST_DIR     := $(BUILD_DIR)/tests
 COV_DIR      := $(BUILD_DIR)/cov
+SAN_DIR      := $(BUILD_DIR)/san
 CORE_OBJS    := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CORE_SRCS))
 MAIN_OBJ     := $(BUILD_DIR)/main.o
 MAIN_LIB_OBJ := $(BUILD_DIR)/main_lib.o
@@ -39,7 +45,7 @@ UNITY_OBJ    := $(BUILD_DIR)/unity.o
 TEST_BINS    := $(addprefix $(TEST_DIR)/,$(UNITY_TESTS)) $(TEST_DIR)/test_main
 TARGET       := llm
 
-.PHONY: all pure test test-c test-py coverage clean
+.PHONY: all pure test test-c test-py sanitize asan coverage clean
 
 all: $(TARGET)
 
@@ -47,7 +53,7 @@ pure:
 	$(MAKE) clean
 	$(MAKE) USE_ACCELERATE=0 all
 
-$(BUILD_DIR) $(TEST_DIR) $(COV_DIR):
+$(BUILD_DIR) $(TEST_DIR) $(COV_DIR) $(SAN_DIR):
 	@mkdir -p $@
 
 $(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
@@ -78,6 +84,28 @@ test-py: $(TARGET)
 	python3 tests/test_tools.py
 
 test: test-c test-py
+
+# Run all Unity C suites under Sanitizers (UBSan + GuardEdges on macOS, ASan+UBSan on Linux)
+sanitize: | $(SAN_DIR)
+	@set -e; \
+	$(CC) $(SAN_CFLAGS) -DLLM_NO_MAIN -c src/main.c -o $(SAN_DIR)/main_lib.o; \
+	$(CC) $(SAN_CFLAGS) -c tests/unity/unity.c -o $(SAN_DIR)/unity.o; \
+	SAN_OBJS=""; \
+	for f in $(CORE_SRCS); do \
+		base=$$(basename $$f .c); \
+		$(CC) $(SAN_CFLAGS) -c $$f -o $(SAN_DIR)/$$base.o; \
+		SAN_OBJS="$$SAN_OBJS $(SAN_DIR)/$$base.o"; \
+	done; \
+	for t in $(UNITY_TESTS); do \
+		$(CC) $(SAN_CFLAGS) tests/$$t.c $$SAN_OBJS $(SAN_DIR)/unity.o -o $(SAN_DIR)/$$t $(SAN_LDFLAGS); \
+		$(SAN_ENV) $(SAN_DIR)/$$t > /dev/null; \
+	done; \
+	$(CC) $(SAN_CFLAGS) tests/test_main.c $$SAN_OBJS $(SAN_DIR)/main_lib.o $(SAN_DIR)/unity.o -o $(SAN_DIR)/test_main $(SAN_LDFLAGS); \
+	$(SAN_ENV) $(SAN_DIR)/test_main > /dev/null; \
+	echo "ALL C UNITY SUITES PASSED UNDER SANITIZERS ($(SAN_FLAGS))!"
+
+asan:
+	$(MAKE) SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" sanitize
 
 coverage: | $(COV_DIR)
 	@rm -f $(COV_DIR)/*.profraw $(COV_DIR)/merged.profdata

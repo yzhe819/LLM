@@ -114,6 +114,13 @@ static void test_tokenizer_v1_compat_and_error_cases(void) {
     FWRITE_CHECK(hdr, sizeof(uint32_t), 256, fp);
     fclose(fp);
     TEST_ASSERT_EQUAL_INT(-1, tokenizer_init(&tok, TOK_BAD));
+
+    /* Corrupt/huge vocab_size rejected before allocation (no OOM) */
+    fp = FOPEN_CHECK(TOK_BAD, "wb");
+    hdr[2] = 0xFFFFFFFFU;
+    FWRITE_CHECK(hdr, sizeof(uint32_t), 256, fp);
+    fclose(fp);
+    TEST_ASSERT_EQUAL_INT(-1, tokenizer_init(&tok, TOK_BAD));
 }
 
 int main(void) {

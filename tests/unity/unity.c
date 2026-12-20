@@ -10,6 +10,9 @@ UnityState Unity;
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((weak)) void setUp(void) {}
 __attribute__((weak)) void tearDown(void) {}
+#elif defined(UNITY_DEFINE_DEFAULT_HOOKS)
+void setUp(void) {}
+void tearDown(void) {}
 #endif
 
 void UnityBegin(const char *filename) {

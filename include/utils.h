@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/types.h>
 #include "constants.h"
 
 /*
@@ -16,7 +17,7 @@ void *llm_calloc_check(size_t count, size_t size, const char *file, int line);
 FILE *llm_fopen_check(const char *path, const char *mode, const char *file, int line);
 void  llm_fread_check(void *ptr, size_t size, size_t count, FILE *fp, const char *file, int line);
 void  llm_fwrite_check(const void *ptr, size_t size, size_t count, FILE *fp, const char *file, int line);
-void  llm_fseek_check(FILE *fp, long offset, int whence, const char *file, int line);
+void  llm_fseek_check(FILE *fp, off_t offset, int whence, const char *file, int line);
 
 #define MALLOC_CHECK(bytes)          llm_malloc_check((bytes), __FILE__, __LINE__)
 #define CALLOC_CHECK(count, size)    llm_calloc_check((count), (size), __FILE__, __LINE__)
@@ -24,6 +25,12 @@ void  llm_fseek_check(FILE *fp, long offset, int whence, const char *file, int l
 #define FREAD_CHECK(p, s, n, fp)     llm_fread_check((p), (s), (n), (fp), __FILE__, __LINE__)
 #define FWRITE_CHECK(p, s, n, fp)    llm_fwrite_check((p), (s), (n), (fp), __FILE__, __LINE__)
 #define FSEEK_CHECK(fp, off, whence) llm_fseek_check((fp), (off), (whence), __FILE__, __LINE__)
+
+/* Strict string/number parsing helpers (return 0 on success, -1 on invalid/overflow/truncation). */
+int llm_parse_int(const char *s, int *out);
+int llm_parse_float(const char *s, float *out);
+int llm_parse_u64(const char *s, uint64_t *out);
+int llm_copy_str(char *dst, size_t dst_size, const char *src);
 
 /* Returns 1 if a file exists and is readable, 0 otherwise. */
 int llm_file_exists(const char *path);

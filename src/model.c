@@ -150,10 +150,10 @@ static void gpt2_ensure_activations(GPT2 *model, int B, int T) {
     model->targets = (int *)CALLOC_CHECK(bt, sizeof(int));
 }
 
-void gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int T) {
-    if (model->params_memory == NULL) {
-        fprintf(stderr, "[ERROR] gpt2_forward called on uninitialized model.\n");
-        exit(EXIT_FAILURE);
+int gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int T) {
+    if (!model || model->params_memory == NULL || !inputs) {
+        fprintf(stderr, "[ERROR] gpt2_forward called with invalid model or inputs.\n");
+        return -1;
     }
 
     int V = model->config.vocab_size, Vp = model->config.padded_vocab_size;
@@ -162,14 +162,14 @@ void gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int
 
     if (B <= 0 || T <= 0 || T > maxT) {
         fprintf(stderr, "[ERROR] Invalid forward shape B=%d, T=%d (maxT=%d)\n", B, T, maxT);
-        exit(EXIT_FAILURE);
+        return -1;
     }
 
     size_t bt = (size_t)B * (size_t)T;
     for (size_t i = 0; i < bt; i++) {
         if (inputs[i] < 0 || inputs[i] >= V || (targets && (targets[i] < 0 || targets[i] >= V))) {
             fprintf(stderr, "[ERROR] Token ID out of range [0, %d)\n", V);
-            exit(EXIT_FAILURE);
+            return -1;
         }
     }
 
@@ -194,13 +194,13 @@ void gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int
         matmul_forward(a.qkv, a.ln1, w.qkvw, w.qkvb, B, T, C, LLM_QKV_FACTOR * C);
         attention_forward(a.atty, a.preatt, a.att, a.qkv, B, T, C, NH);
         matmul_forward(a.attproj, a.atty, w.attprojw, w.attprojb, B, T, C, C);
-        residual_forward(a.residual2, res, a.attproj, (int)btc);
+        residual_forward(a.residual2, res, a.attproj, btc);
 
         layernorm_forward(a.ln2, a.ln2_mean, a.ln2_rstd, a.residual2, w.ln2w, w.ln2b, B, T, C);
         matmul_forward(a.fch, a.ln2, w.fcw, w.fcb, B, T, C, LLM_MLP_EXPANSION * C);
-        gelu_forward(a.fch_gelu, a.fch, (int)(LLM_MLP_EXPANSION * btc));
+        gelu_forward(a.fch_gelu, a.fch, LLM_MLP_EXPANSION * btc);
         matmul_forward(a.fcproj, a.fch_gelu, w.fcprojw, w.fcprojb, B, T, LLM_MLP_EXPANSION * C, C);
-        residual_forward(a.residual3, a.residual2, a.fcproj, (int)btc);
+        residual_forward(a.residual3, a.residual2, a.fcproj, btc);
     }
 
     /* 3. Final LayerNorm + tied LM head */
@@ -219,6 +219,7 @@ void gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int
     } else {
         model->mean_loss = -1.0f;
     }
+    return 0;
 }
 
 void gpt2_zero_grad(GPT2 *model) {
@@ -226,10 +227,10 @@ void gpt2_zero_grad(GPT2 *model) {
     if (model->grads_acts_memory) memset(model->grads_acts_memory, 0, model->num_grad_acts * sizeof(float));
 }
 
-void gpt2_backward(GPT2 *model) {
-    if (model->mean_loss < 0.0f) {
+int gpt2_backward(GPT2 *model) {
+    if (!model || model->mean_loss < 0.0f) {
         fprintf(stderr, "[ERROR] gpt2_backward requires gpt2_forward with targets.\n");
-        exit(EXIT_FAILURE);
+        return -1;
     }
 
     int B = model->batch_size, T = model->seq_len;
@@ -271,14 +272,14 @@ void gpt2_backward(GPT2 *model) {
         LayerActs    a  = slice_layer_acts(model->acts, l, bt, (size_t)C, bnh_tt);
 
         /* MLP backward */
-        residual_backward(g.dresidual2, g.dfcproj, g.dresidual3, (int)btc);
+        residual_backward(g.dresidual2, g.dfcproj, g.dresidual3, btc);
         matmul_backward(g.dfch_gelu, dw.fcprojw, dw.fcprojb, g.dfcproj, a.fch_gelu, w.fcprojw, B, T, LLM_MLP_EXPANSION * C, C);
-        gelu_backward(g.dfch, a.fch, g.dfch_gelu, (int)(LLM_MLP_EXPANSION * btc));
+        gelu_backward(g.dfch, a.fch, g.dfch_gelu, LLM_MLP_EXPANSION * btc);
         matmul_backward(g.dln2, dw.fcw, dw.fcb, g.dfch, a.ln2, w.fcw, B, T, C, LLM_MLP_EXPANSION * C);
         layernorm_backward(g.dresidual2, dw.ln2w, dw.ln2b, g.dln2, a.residual2, w.ln2w, a.ln2_mean, a.ln2_rstd, B, T, C);
 
         /* Attention backward */
-        residual_backward(g.dresidual_in, g.dattproj, g.dresidual2, (int)btc);
+        residual_backward(g.dresidual_in, g.dattproj, g.dresidual2, btc);
         matmul_backward(g.datty, dw.attprojw, dw.attprojb, g.dattproj, a.atty, w.attprojw, B, T, C, C);
         attention_backward(g.dqkv, g.dpreatt, g.datt, g.datty, a.qkv, a.att, B, T, C, NH);
         matmul_backward(g.dln1, dw.qkvw, dw.qkvb, g.dqkv, a.ln1, w.qkvw, B, T, C, LLM_QKV_FACTOR * C);
@@ -288,6 +289,7 @@ void gpt2_backward(GPT2 *model) {
     }
 
     encoder_backward(model->grads.wte, model->grads.wpe, g.dresidual_in, model->inputs, B, T, C);
+    return 0;
 }
 
 void gpt2_print_summary(const GPT2 *model) {

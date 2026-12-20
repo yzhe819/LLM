@@ -38,7 +38,7 @@ void softmax_forward(float *probs, const float *logits, int B, int T, int V, int
                 probs_bt[i] = p;
                 sum += p;
             }
-            float inv_sum = 1.0f / sum;
+            float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
             for (int i = 0; i < V; i++) {
                 probs_bt[i] *= inv_sum;
             }

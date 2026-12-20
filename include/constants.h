@@ -22,6 +22,12 @@
 #define LLM_MS_PER_SEC               1000.0
 #define LLM_NS_TO_SEC                1e-9
 
+#define LLM_MAX_ALLOWED_VOCAB        1000000
+#define LLM_MAX_ALLOWED_SEQ_LEN      131072
+#define LLM_MAX_ALLOWED_LAYERS       256
+#define LLM_MAX_ALLOWED_CHANNELS     65536
+#define LLM_CKPT_META_BYTES          24
+
 /* --------------------------------------------------------------------------
  * 2. karpathy/llm.c Binary Format Protocol & Header Indices
  * -------------------------------------------------------------------------- */

@@ -111,6 +111,20 @@ static void test_config_load_file_error_cases(void) {
     fprintf(fp, "unknown_param = 123\n");
     fclose(fp);
     TEST_ASSERT_EQUAL_INT(-1, config_load_file(TMP_CONF, &m, &t, &s, &p));
+
+    /* Invalid numeric value */
+    fp = FOPEN_CHECK(TMP_CONF, "w");
+    fprintf(fp, "lr = not_a_float\n");
+    fclose(fp);
+    TEST_ASSERT_EQUAL_INT(-1, config_load_file(TMP_CONF, &m, &t, &s, &p));
+
+    /* Overlong line (> LLM_MAX_CONFIG_LINE_LEN) rejected cleanly */
+    fp = FOPEN_CHECK(TMP_CONF, "w");
+    fprintf(fp, "checkpoint = ");
+    for (int i = 0; i < LLM_MAX_CONFIG_LINE_LEN + 20; i++) fputc('a', fp);
+    fputc('\n', fp);
+    fclose(fp);
+    TEST_ASSERT_EQUAL_INT(-1, config_load_file(TMP_CONF, &m, &t, &s, &p));
 }
 
 int main(void) {

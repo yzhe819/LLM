@@ -1,6 +1,8 @@
 #ifndef LLM_LAYERS_H
 #define LLM_LAYERS_H
 
+#include <stddef.h>
+
 /*
  * Neural network building blocks for GPT-2.
  * Each pair of (forward, backward) functions lives in its own dedicated .c file
@@ -38,12 +40,12 @@ void attention_backward(float *dinp, float *dpreatt, float *datt,
                         int B, int T, int C, int NH);
 
 /* 5. GELU Activation (src/layer_gelu.c) */
-void gelu_forward(float *out, const float *inp, int N);
-void gelu_backward(float *dinp, const float *inp, const float *dout, int N);
+void gelu_forward(float *out, const float *inp, size_t N);
+void gelu_backward(float *dinp, const float *inp, const float *dout, size_t N);
 
 /* 6. Residual Skip Connection (src/layer_residual.c) */
-void residual_forward(float *out, const float *inp1, const float *inp2, int N);
-void residual_backward(float *dinp1, float *dinp2, const float *dout, int N);
+void residual_forward(float *out, const float *inp1, const float *inp2, size_t N);
+void residual_backward(float *dinp1, float *dinp2, const float *dout, size_t N);
 
 /* 7. Softmax and Cross-Entropy Loss (src/layer_loss.c) */
 void softmax_forward(float *probs, const float *logits, int B, int T, int V, int Vp);

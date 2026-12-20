@@ -46,6 +46,12 @@ int tokenizer_init(Tokenizer *tok, const char *filename) {
 
     uint32_t version = header[HDR_VERSION];
     tok->vocab_size = header[HDR_TOK_VOCAB_SIZE];
+    if (tok->vocab_size == 0 || tok->vocab_size > LLM_MAX_ALLOWED_VOCAB) {
+        fprintf(stderr, "[ERROR] Invalid tokenizer vocab_size %u in '%s'.\n",
+                tok->vocab_size, filename);
+        fclose(fp);
+        return -1;
+    }
     if (version == LLMC_TOKENIZER_VERSION_V1) {
         tok->eot_token = (tok->vocab_size > LLMC_GPT2_EOT_TOKEN) ? LLMC_GPT2_EOT_TOKEN : 0;
     } else if (version == LLMC_TOKENIZER_VERSION_V2) {

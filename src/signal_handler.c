@@ -60,10 +60,11 @@ void signal_handler_install(const char *stop_file_path) {
 }
 
 void signal_handler_reset(void) {
-    g_stop_requested  = 0;
-    g_signal_count    = 0;
-    g_last_signal     = 0;
-    g_stopped_by_file = 0;
+    g_stop_requested    = 0;
+    g_signal_count      = 0;
+    g_last_signal       = 0;
+    g_stopped_by_file   = 0;
+    g_stop_file_path[0] = '\0';
 }
 
 int signal_stop_requested(void) {

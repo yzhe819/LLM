@@ -183,7 +183,7 @@ class GPT2BPETokenizer:
         return word
 
     def encode(self, text: str) -> List[int]:
-        """Encode UTF-8 text to token IDs (auto-accelerates via tiktoken if installed)."""
+        """Encode UTF-8 text to GPT-2 BPE token IDs using pure Python stdlib."""
         tokens: List[int] = []
         for match in _GPT2_SPLIT_RE.findall(text):
             encoded_word = "".join(self.byte_encoder[b] for b in match.encode("utf-8"))
@@ -207,6 +207,8 @@ class GPT2BPETokenizer:
         return raw.decode("utf-8", errors="replace")
 
     def export_llmc(self, output_path: str) -> None:
+        if not self.decoder:
+            raise ValueError("Cannot export empty tokenizer vocabulary.")
         max_id = max(self.decoder.keys())
         token_bytes = [self.token_id_to_bytes(i) for i in range(max_id + 1)]
         write_llmc_tokenizer(output_path, token_bytes, self.eot_token)

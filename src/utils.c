@@ -3,6 +3,7 @@
 #include "utils.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,11 +56,55 @@ void llm_fwrite_check(const void *ptr, size_t size, size_t count, FILE *fp, cons
     }
 }
 
-void llm_fseek_check(FILE *fp, long offset, int whence, const char *file, int line) {
-    if (fseek(fp, offset, whence) != 0) {
-        fprintf(stderr, "[ERROR] fseek failed at %s:%d: %s\n", file, line, strerror(errno));
+void llm_fseek_check(FILE *fp, off_t offset, int whence, const char *file, int line) {
+    if (fseeko(fp, offset, whence) != 0) {
+        fprintf(stderr, "[ERROR] fseeko failed at %s:%d: %s\n", file, line, strerror(errno));
         exit(EXIT_FAILURE);
     }
+}
+
+int llm_parse_int(const char *s, int *out) {
+    if (!s || s[0] == '\0' || !out) return -1;
+    errno = 0;
+    char *end = NULL;
+    long val = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0' || val < INT_MIN || val > INT_MAX) {
+        return -1;
+    }
+    *out = (int)val;
+    return 0;
+}
+
+int llm_parse_float(const char *s, float *out) {
+    if (!s || s[0] == '\0' || !out) return -1;
+    errno = 0;
+    char *end = NULL;
+    float val = strtof(s, &end);
+    if (errno == ERANGE || end == s || *end != '\0' || !isfinite(val)) {
+        return -1;
+    }
+    *out = val;
+    return 0;
+}
+
+int llm_parse_u64(const char *s, uint64_t *out) {
+    if (!s || s[0] == '\0' || s[0] == '-' || !out) return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long val = strtoull(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0') {
+        return -1;
+    }
+    *out = (uint64_t)val;
+    return 0;
+}
+
+int llm_copy_str(char *dst, size_t dst_size, const char *src) {
+    if (!dst || !src || dst_size == 0) return -1;
+    size_t len = strlen(src);
+    if (len >= dst_size) return -1;
+    memcpy(dst, src, len + 1);
+    return 0;
 }
 
 int llm_file_exists(const char *path) {

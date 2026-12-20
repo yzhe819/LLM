@@ -63,12 +63,16 @@ static inline int llm_pad_vocab_size(int vocab_size, int align) {
     return ((vocab_size + align - 1) / align) * align;
 }
 
-/* Returns 1 if model config is structurally valid, 0 otherwise. */
+/* Returns 1 if model config is structurally valid and within safe bounds, 0 otherwise. */
 static inline int gpt2_config_is_valid(const GPT2Config *cfg) {
     if (!cfg) return 0;
-    if (cfg->max_seq_len <= 0 || cfg->vocab_size <= 0) return 0;
-    if (cfg->padded_vocab_size < cfg->vocab_size) return 0;
-    if (cfg->num_layers <= 0 || cfg->num_heads <= 0 || cfg->channels <= 0) return 0;
+    if (cfg->max_seq_len <= 0 || cfg->max_seq_len > LLM_MAX_ALLOWED_SEQ_LEN) return 0;
+    if (cfg->vocab_size <= 0 || cfg->vocab_size > LLM_MAX_ALLOWED_VOCAB) return 0;
+    if (cfg->padded_vocab_size < cfg->vocab_size ||
+        cfg->padded_vocab_size > LLM_MAX_ALLOWED_VOCAB + LLM_VOCAB_ALIGN_GPT2) return 0;
+    if (cfg->num_layers <= 0 || cfg->num_layers > LLM_MAX_ALLOWED_LAYERS) return 0;
+    if (cfg->num_heads <= 0 || cfg->channels <= 0 ||
+        cfg->channels > LLM_MAX_ALLOWED_CHANNELS) return 0;
     if (cfg->channels % cfg->num_heads != 0) return 0;
     return 1;
 }

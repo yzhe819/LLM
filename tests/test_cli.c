@@ -133,12 +133,14 @@ static void test_cli_parse_generate_inspect_help_and_errors(void) {
     char *missing_val[] = {"llm", "train", "--lr"};
     char *missing_cfg[] = {"llm", "train", "--config"};
     char *bad_cfg[]     = {"llm", "train", "--config", "build/missing.conf"};
+    char *bad_num[]     = {"llm", "train", "--lr", "abc"};
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(2, bad_cmd, &opts));
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(2, bad_ins, &opts));
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, bad_flag, &opts));
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, missing_val, &opts));
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, missing_cfg, &opts));
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(4, bad_cfg, &opts));
+    TEST_ASSERT_EQUAL_INT(-1, cli_parse(4, bad_num, &opts));
 }
 
 int main(void) {

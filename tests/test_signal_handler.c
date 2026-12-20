@@ -56,6 +56,12 @@ static void test_stop_file_triggers_and_cleans_up(void) {
     /* Cleanup removes the stop-file so a subsequent resume won't stop immediately */
     signal_cleanup_stop_file();
     TEST_ASSERT_EQUAL_INT(0, llm_file_exists(STOP_FILE));
+
+    /* Reset also clears stop_file_path so an old path is no longer watched */
+    signal_handler_reset();
+    fp = FOPEN_CHECK(STOP_FILE, "wb");
+    fclose(fp);
+    TEST_ASSERT_EQUAL_INT(0, signal_stop_requested());
 }
 
 int main(void) {

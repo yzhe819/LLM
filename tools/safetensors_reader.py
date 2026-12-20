@@ -1,25 +1,19 @@
 """
 Zero-dependency pure-Python reader for HuggingFace `.safetensors` files.
 
-Safetensors layout (https://huggingface.co/docs/safetensors):
-  - Bytes [0..8)                  : uint64 little-endian header length `N`
-  - Bytes [8..8+N)                : UTF-8 JSON mapping tensor_name ->
-                                    {"dtype": "F32"|"F16"|"BF16",
-                                     "shape": [...],
-                                     "data_offsets": [start, end]}
-  - Bytes [8+N .. EOF]            : Contiguous raw little-endian tensor bytes
-
-Supports both single-file `model.safetensors` and sharded
-`model.safetensors.index.json` repositories.
+Validates tensor byte offsets against dtype & shape, guards sharded
+`model.safetensors.index.json` against path traversal, and reuses open file
+handles per shard instead of reopening the file on every tensor read.
 """
 
 from __future__ import annotations
 
 import array
 import json
+import math
 import os
 import struct
-from typing import Dict, List, Tuple
+from typing import BinaryIO, Dict, List, Tuple
 
 from constants import (
     GPT2_KEY_PREFIXES,
@@ -29,6 +23,8 @@ from constants import (
 )
 from llmc_format import bytes_to_f32_array
 
+_DTYPE_ITEMSIZE: Dict[str, int] = {"F32": 4, "F16": 2, "BF16": 2}
+
 
 class SafetensorsReader:
     """Read tensors on demand from one or more .safetensors files."""
@@ -37,8 +33,23 @@ class SafetensorsReader:
         if not paths:
             raise ValueError("SafetensorsReader requires at least one file path.")
         self._index: Dict[str, Tuple[str, int, str, Tuple[int, ...], int, int]] = {}
+        self._handles: Dict[str, BinaryIO] = {}
         for path in paths:
             self._register_file(path)
+
+    def __enter__(self) -> "SafetensorsReader":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    def close(self) -> None:
+        for fp in self._handles.values():
+            fp.close()
+        self._handles.clear()
+
+    def __del__(self) -> None:
+        self.close()
 
     @classmethod
     def from_path(cls, path: str) -> "SafetensorsReader":
@@ -61,22 +72,29 @@ class SafetensorsReader:
                 return cls(st_files)
 
         if path.endswith(".index.json"):
-            base_dir = os.path.dirname(os.path.abspath(path))
+            base_dir = os.path.realpath(os.path.dirname(os.path.abspath(path)))
             with open(path, "r", encoding="utf-8") as fp:
                 index_data = json.load(fp)
-            shard_names = sorted(set(index_data["weight_map"].values()))
-            return cls([os.path.join(base_dir, s) for s in shard_names])
+            shard_paths: List[str] = []
+            for shard in sorted(set(index_data["weight_map"].values())):
+                resolved = os.path.realpath(os.path.join(base_dir, shard))
+                if os.path.commonpath([base_dir, resolved]) != base_dir:
+                    raise ValueError(f"Unsafe shard path traversal rejected: '{shard}'")
+                shard_paths.append(resolved)
+            return cls(shard_paths)
 
         return cls([path])
 
     def _register_file(self, path: str) -> None:
+        file_size = os.path.getsize(path)
         with open(path, "rb") as fp:
             header_len_raw = fp.read(SAFETENSORS_HEADER_LEN_BYTES)
             if len(header_len_raw) != SAFETENSORS_HEADER_LEN_BYTES:
                 raise ValueError(f"Invalid safetensors file (too short): {path}")
             (header_len,) = struct.unpack("<Q", header_len_raw)
-            header_json = fp.read(header_len).decode("utf-8")
-            header = json.loads(header_json)
+            if SAFETENSORS_HEADER_LEN_BYTES + header_len > file_size:
+                raise ValueError(f"Invalid safetensors header length in: {path}")
+            header = json.loads(fp.read(header_len).decode("utf-8"))
 
         data_base = SAFETENSORS_HEADER_LEN_BYTES + header_len
         for name, meta in header.items():
@@ -85,6 +103,15 @@ class SafetensorsReader:
             dtype = meta["dtype"]
             shape = tuple(int(d) for d in meta["shape"])
             start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+            if start < 0 or end < start or data_base + end > file_size:
+                raise ValueError(f"Invalid data_offsets [{start}, {end}] for '{name}' in '{path}'")
+            if dtype in _DTYPE_ITEMSIZE:
+                expected_bytes = math.prod(shape) * _DTYPE_ITEMSIZE[dtype]
+                if (end - start) != expected_bytes:
+                    raise ValueError(
+                        f"Byte size mismatch for '{name}': offsets span {end - start}, "
+                        f"expected {expected_bytes} for {dtype} {shape}"
+                    )
             self._index[name] = (path, data_base, dtype, shape, start, end)
 
     def keys(self) -> List[str]:
@@ -94,10 +121,6 @@ class SafetensorsReader:
         return name in self._index
 
     def resolve_gpt2_key(self, suffix: str) -> str:
-        """
-        Resolve canonical GPT-2 tensor suffix whether stored with or without the
-        `transformer.` prefix (HuggingFace GPT-2 repos use both conventions).
-        """
         for prefix in GPT2_KEY_PREFIXES:
             cand = f"{prefix}{suffix}"
             if cand in self._index:
@@ -112,13 +135,15 @@ class SafetensorsReader:
         if name not in self._index:
             raise KeyError(f"Tensor '{name}' not found.")
         path, data_base, dtype, shape, start, end = self._index[name]
-        with open(path, "rb") as fp:
-            fp.seek(data_base + start)
-            raw = fp.read(end - start)
+        fp = self._handles.get(path)
+        if fp is None or fp.closed:
+            fp = open(path, "rb")
+            self._handles[path] = fp
+        fp.seek(data_base + start)
+        raw = fp.read(end - start)
         if len(raw) != (end - start):
             raise IOError(f"Truncated read for tensor '{name}' in '{path}'")
         return bytes_to_f32_array(raw, dtype), shape
 
     def get_gpt2_f32(self, suffix: str) -> Tuple[array.array, Tuple[int, ...]]:
-        """Resolve GPT-2 key suffix (with/without `transformer.` prefix) and return float32 array."""
         return self.get_f32(self.resolve_gpt2_key(suffix))
