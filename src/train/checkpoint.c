@@ -7,6 +7,9 @@
 #include <string.h>
 #include <unistd.h>
 
+_Static_assert(sizeof(float) == 4, "Binary checkpoint I/O requires 32-bit IEEE-754 float");
+_Static_assert(sizeof(int32_t) == 4, "Binary checkpoint I/O requires 32-bit int32_t");
+
 /*
  * Atomic Model (.bin) & Resumable Training Checkpoint (.ckpt) I/O
  *

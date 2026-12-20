@@ -306,3 +306,59 @@ void attention_backward(float *dinp, float *dpreatt, float *datt,
         attention_range_worker(0, (size_t)total_jobs, 0, &ctx);
     }
 }
+
+/*
+ * Single-token incremental causal attention against head-major KV buffers
+ * k_layer, v_layer of shape (NH, maxT, hs). Appends K/V from qkv (3*C) at
+ * index `pos` and writes output into `out` (C), reusing `scores` (maxT).
+ */
+void attention_kv_step(float *out, float *k_layer, float *v_layer,
+                       float *scores, const float *qkv,
+                       int maxT, int pos, int C, int NH) {
+    int    hs          = C / NH;
+    int    len         = pos + 1;
+    float  scale       = 1.0f / sqrtf((float)hs);
+    size_t head_stride = (size_t)maxT * (size_t)hs;
+
+    for (int h = 0; h < NH; h++) {
+        const float *query = qkv + (size_t)(h * hs);
+        const float *k_new = qkv + (size_t)C + (size_t)(h * hs);
+        const float *v_new = qkv + (size_t)(2 * C) + (size_t)(h * hs);
+
+        float *k_head = k_layer + (size_t)h * head_stride;
+        float *v_head = v_layer + (size_t)h * head_stride;
+        memcpy(k_head + (size_t)pos * (size_t)hs, k_new, (size_t)hs * sizeof(float));
+        memcpy(v_head + (size_t)pos * (size_t)hs, v_new, (size_t)hs * sizeof(float));
+
+#ifdef LLM_USE_CBLAS
+        cblas_sgemv(CblasRowMajor, CblasNoTrans,
+                    len, hs, scale, k_head, hs, query, 1, 0.0f, scores, 1);
+#else
+        for (int t2 = 0; t2 < len; t2++) {
+            const float *key = k_head + (size_t)t2 * (size_t)hs;
+            float dot = 0.0f;
+            for (int i = 0; i < hs; i++) {
+                dot += query[i] * key[i];
+            }
+            scores[t2] = dot * scale;
+        }
+#endif
+
+        causal_softmax_row(scores, scores, pos, len);
+
+        float *out_head = out + (size_t)(h * hs);
+#ifdef LLM_USE_CBLAS
+        cblas_sgemv(CblasRowMajor, CblasTrans,
+                    len, hs, 1.0f, v_head, hs, scores, 1, 0.0f, out_head, 1);
+#else
+        memset(out_head, 0, (size_t)hs * sizeof(float));
+        for (int t2 = 0; t2 < len; t2++) {
+            const float *val = v_head + (size_t)t2 * (size_t)hs;
+            float w = scores[t2];
+            for (int i = 0; i < hs; i++) {
+                out_head[i] += w * val[i];
+            }
+        }
+#endif
+    }
+}

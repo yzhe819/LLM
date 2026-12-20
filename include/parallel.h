@@ -8,7 +8,9 @@
  *
  * Spawns background worker threads once on first use and reuses them across all
  * training/inference steps, avoiding per-layer pthread_create/join overhead.
- * When compiled without USE_THREADS, executes inline on the calling thread.
+ * Set environment variable LLM_NUM_THREADS (1..LLM_PARALLEL_MAX_THREADS) to
+ * override automatic CPU-core detection. When compiled without USE_THREADS,
+ * executes inline on the calling thread.
  */
 
 typedef void (*LLMParallelFn)(size_t start, size_t end, int worker_id, void *ctx);
@@ -18,9 +20,8 @@ int llm_parallel_num_threads(void);
 
 /*
  * Partition [0, total_items) across up to llm_parallel_num_threads() threads.
- * Each participating thread invokes fn(start, end, worker_id, ctx) where
- * worker_id is in [0, llm_parallel_num_threads()). Falls back inline when
- * total_items < 2 * min_items_per_thread or USE_THREADS is disabled.
+ * Safe under re-entrant worker calls and concurrent external callers (falls back
+ * inline when the pool is busy or when total_items < 2 * min_items_per_thread).
  */
 void llm_parallel_for(size_t total_items, size_t min_items_per_thread,
                       LLMParallelFn fn, void *ctx);

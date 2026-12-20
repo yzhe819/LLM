@@ -28,6 +28,9 @@ void        attention_forward(float *out, float *preatt, float *att, const float
 void        attention_backward(float *dinp, float *dpreatt, float *datt,
                                const float *dout, const float *inp, const float *att,
                                int B, int T, int C, int NH);
+void        attention_kv_step(float *out, float *k_layer, float *v_layer,
+                              float *scores, const float *qkv,
+                              int maxT, int pos, int C, int NH);
 
 void        gelu_forward(float *out, const float *inp, size_t N);
 void        gelu_backward(float *dinp, const float *inp, const float *dout, size_t N);

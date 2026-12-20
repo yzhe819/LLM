@@ -7,7 +7,7 @@
 #include <sys/types.h>
 #include "constants.h"
 
-/* Checked memory allocation and file I/O helpers. */
+/* Fail-fast memory allocation and checked file I/O wrappers (abort on OOM or I/O error). */
 void *llm_malloc_check(size_t bytes, const char *file, int line);
 void *llm_calloc_check(size_t count, size_t size, const char *file, int line);
 FILE *llm_fopen_check(const char *path, const char *mode, const char *file, int line);

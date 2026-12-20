@@ -177,10 +177,40 @@ static void test_attention_multithreaded_path_forward_and_backward(void) {
     free(datt);
 }
 
+static void test_attention_kv_step_matches_batched_forward(void) {
+    const int T  = 6;
+    const int C  = 8;
+    const int NH = 2;
+
+    float inp[144]; /* T * 3 * C */
+    float out_full[48];
+    float preatt[72];
+    float att[72];
+
+    uint64_t rng = 8080ULL;
+    for (int i = 0; i < 144; i++) {
+        inp[i] = llm_rand_normal(&rng) * 0.5f;
+    }
+    attention_forward(out_full, preatt, att, inp, 1, T, C, NH);
+
+    float k_layer[48] = {0};
+    float v_layer[48] = {0};
+    float scores[6]   = {0};
+    float out_step[8] = {0};
+
+    for (int pos = 0; pos < T; pos++) {
+        attention_kv_step(out_step, k_layer, v_layer, scores,
+                          inp + (size_t)pos * (size_t)(3 * C), T, pos, C, NH);
+        TEST_ASSERT_EQUAL_FLOAT_ARRAY(out_full + (size_t)pos * (size_t)C,
+                                      out_step, (size_t)C, 1e-5f);
+    }
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_attention_forward_is_strictly_causal);
     RUN_TEST(test_attention_backward_matches_finite_differences);
     RUN_TEST(test_attention_multithreaded_path_forward_and_backward);
+    RUN_TEST(test_attention_kv_step_matches_batched_forward);
     return UNITY_END();
 }

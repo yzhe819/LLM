@@ -2,20 +2,10 @@
 #include "layers.h"
 #include "utils.h"
 
-#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(USE_ACCELERATE)
-#define ACCELERATE_NEW_LAPACK
-#include <Accelerate/Accelerate.h>
-#define LLM_USE_CBLAS 1
-#elif defined(USE_OPENBLAS)
-#include <cblas.h>
-#define LLM_USE_CBLAS 1
-#endif
 
 /*
  * GPT-2 Transformer Model Lifecycle (karpathy/llm.c compatible)
@@ -111,95 +101,6 @@ static void fill_normal(float *dst, size_t n, float std, uint64_t *rng) {
 static void fill_const(float *dst, size_t n, float val) {
     for (size_t i = 0; i < n; i++) {
         dst[i] = val;
-    }
-}
-
-/*
- * Single-token causal attention against head-major KV cache (L, NH, maxT, hs).
- * Each head's cached K[0..pos] and V[0..pos] are contiguous (pos+1, hs) matrices,
- * enabling cache-line sequential scans and direct cblas_sgemv acceleration.
- */
-static void kv_attention_step(KVCache *cache, int layer, int pos) {
-    int   maxT  = cache->config.max_seq_len;
-    int   NH    = cache->config.num_heads;
-    int   C     = cache->config.channels;
-    int   hs    = C / NH;
-    int   len   = pos + 1;
-    float scale = 1.0f / sqrtf((float)hs);
-
-    size_t head_stride = (size_t)maxT * (size_t)hs;
-    size_t layer_base  = (size_t)layer * (size_t)NH * head_stride;
-    float *k_layer     = cache->k_cache + layer_base;
-    float *v_layer     = cache->v_cache + layer_base;
-
-    for (int h = 0; h < NH; h++) {
-        const float *query = cache->qkv + (size_t)(h * hs);
-        const float *k_new = cache->qkv + (size_t)C + (size_t)(h * hs);
-        const float *v_new = cache->qkv + (size_t)(2 * C) + (size_t)(h * hs);
-
-        float *k_head = k_layer + (size_t)h * head_stride;
-        float *v_head = v_layer + (size_t)h * head_stride;
-        memcpy(k_head + (size_t)pos * (size_t)hs, k_new, (size_t)hs * sizeof(float));
-        memcpy(v_head + (size_t)pos * (size_t)hs, v_new, (size_t)hs * sizeof(float));
-
-        float *scores = cache->att_scores;
-#ifdef LLM_USE_CBLAS
-        cblas_sgemv(CblasRowMajor, CblasNoTrans,
-                    len, hs, scale, k_head, hs, query, 1, 0.0f, scores, 1);
-#else
-        for (int t2 = 0; t2 < len; t2++) {
-            const float *key = k_head + (size_t)t2 * (size_t)hs;
-            float dot = 0.0f;
-            for (int i = 0; i < hs; i++) {
-                dot += query[i] * key[i];
-            }
-            scores[t2] = dot * scale;
-        }
-#endif
-
-        float maxval = scores[0];
-        for (int t2 = 1; t2 < len; t2++) {
-            if (scores[t2] > maxval) maxval = scores[t2];
-        }
-
-        float expsum = 0.0f;
-#if defined(USE_ACCELERATE)
-        if (len >= LLM_ATTN_BLAS_MIN_SEQ) {
-            for (int t2 = 0; t2 < len; t2++) {
-                scores[t2] -= maxval;
-            }
-            vvexpf(scores, scores, &len);
-            for (int t2 = 0; t2 < len; t2++) {
-                expsum += scores[t2];
-            }
-        } else
-#endif
-        {
-            for (int t2 = 0; t2 < len; t2++) {
-                scores[t2] = expf(scores[t2] - maxval);
-                expsum += scores[t2];
-            }
-        }
-
-        float inv_sum = (expsum > 0.0f) ? (1.0f / expsum) : 0.0f;
-        for (int t2 = 0; t2 < len; t2++) {
-            scores[t2] *= inv_sum;
-        }
-
-        float *out_head = cache->atty + (size_t)(h * hs);
-#ifdef LLM_USE_CBLAS
-        cblas_sgemv(CblasRowMajor, CblasTrans,
-                    len, hs, 1.0f, v_head, hs, scores, 1, 0.0f, out_head, 1);
-#else
-        memset(out_head, 0, (size_t)hs * sizeof(float));
-        for (int t2 = 0; t2 < len; t2++) {
-            const float *val = v_head + (size_t)t2 * (size_t)hs;
-            float w = scores[t2];
-            for (int i = 0; i < hs; i++) {
-                out_head[i] += w * val[i];
-            }
-        }
-#endif
     }
 }
 
@@ -364,12 +265,17 @@ const float *gpt2_forward_step(const GPT2 *model, KVCache *cache, int token, int
     }
 
     /* 2. Transformer blocks with incremental KV cache */
+    int    NH           = model->config.num_heads;
+    size_t layer_stride = (size_t)maxT * (size_t)C;
     for (int l = 0; l < L; l++) {
-        LayerWeights w = slice_weights(model->params, l, (size_t)C);
+        LayerWeights w       = slice_weights(model->params, l, (size_t)C);
+        float       *k_layer = cache->k_cache + (size_t)l * layer_stride;
+        float       *v_layer = cache->v_cache + (size_t)l * layer_stride;
 
         layernorm_forward(cache->ln, NULL, NULL, cache->x, w.ln1w, w.ln1b, 1, 1, C);
         matmul_forward(cache->qkv, cache->ln, w.qkvw, w.qkvb, 1, 1, C, LLM_QKV_FACTOR * C);
-        kv_attention_step(cache, l, pos);
+        attention_kv_step(cache->atty, k_layer, v_layer, cache->att_scores,
+                          cache->qkv, maxT, pos, C, NH);
         matmul_forward(cache->proj, cache->atty, w.attprojw, w.attprojb, 1, 1, C, C);
         residual_forward(cache->x, cache->x, cache->proj, (size_t)C);
 

@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "unity.h"
 #include "parallel.h"
 #include "constants.h"
@@ -33,6 +35,7 @@ static void nested_outer_worker(size_t start, size_t end, int worker_id, void *r
 }
 
 static void test_parallel_for_inline_multi_nested_and_shutdown(void) {
+    unsetenv("LLM_NUM_THREADS");
     int n_threads = llm_parallel_num_threads();
     TEST_ASSERT_GREATER_OR_EQUAL(1, n_threads);
     TEST_ASSERT_LESS_OR_EQUAL(LLM_PARALLEL_MAX_THREADS, n_threads);
@@ -69,17 +72,35 @@ static void test_parallel_for_inline_multi_nested_and_shutdown(void) {
         TEST_ASSERT_EQUAL_INT(1, nested[i]);
     }
 
-    /* Clean shutdown and re-initialization must both succeed without leaks. */
+    /* Clean shutdown and LLM_NUM_THREADS override (both multi-thread and single-thread). */
     llm_parallel_shutdown();
     llm_parallel_shutdown(); /* idempotent */
 
+#ifdef USE_THREADS
+    setenv("LLM_NUM_THREADS", "2", 1);
+    TEST_ASSERT_EQUAL_INT(2, llm_parallel_num_threads());
+    memset(vals, 0, N * sizeof(int));
+    llm_parallel_for(N, 128, fill_worker, &big_ctx);
+    TEST_ASSERT_EQUAL_INT(2, llm_parallel_num_threads());
+    for (size_t i = 0; i < N; i++) {
+        TEST_ASSERT_EQUAL_INT((int)(i * 3 + 7), vals[i]);
+    }
+    llm_parallel_shutdown();
+
+    setenv("LLM_NUM_THREADS", "1", 1);
+    TEST_ASSERT_EQUAL_INT(1, llm_parallel_num_threads());
     memset(vals, 0, N * sizeof(int));
     llm_parallel_for(N, 128, fill_worker, &big_ctx);
     for (size_t i = 0; i < N; i++) {
         TEST_ASSERT_EQUAL_INT((int)(i * 3 + 7), vals[i]);
     }
-
     llm_parallel_shutdown();
+
+    setenv("LLM_NUM_THREADS", "not_a_number", 1);
+    TEST_ASSERT_GREATER_OR_EQUAL(1, llm_parallel_num_threads());
+    unsetenv("LLM_NUM_THREADS");
+#endif
+
     free(vals);
 }
 

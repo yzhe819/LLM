@@ -22,6 +22,7 @@ ifeq ($(USE_THREADS),1)
 endif
 
 CFLAGS      := $(BASE_FLAGS) -O3
+DEP_FLAGS   := -MMD -MP
 TEST_CFLAGS := $(CFLAGS) -Itests/unity
 COV_CFLAGS  := $(BASE_FLAGS) -O0 -g -Itests/unity -fprofile-instr-generate -fcoverage-mapping
 SAN_FLAGS   ?= $(if $(filter Darwin,$(UNAME_S)),-fsanitize=undefined -fno-sanitize-recover=all,-fsanitize=address,undefined -fno-sanitize-recover=all)
@@ -60,6 +61,7 @@ CORE_OBJS    := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(CORE_SRCS))
 MAIN_OBJ     := $(OBJ_DIR)/cli/main.o
 MAIN_LIB_OBJ := $(OBJ_DIR)/cli/main_lib.o
 UNITY_OBJ    := $(OBJ_DIR)/unity.o
+DEPS         := $(CORE_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) $(MAIN_LIB_OBJ:.o=.d) $(UNITY_OBJ:.o=.d)
 TEST_BINS    := $(addprefix $(TEST_DIR)/,$(UNIT_TESTS) test_main $(INTEGRATION_TESTS))
 PARITY_BIN   := $(TEST_DIR)/gpt2_parity_runner
 
@@ -76,15 +78,17 @@ $(TEST_DIR) $(COV_DIR) $(SAN_DIR):
 
 $(OBJ_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEP_FLAGS) -c $< -o $@
 
 $(MAIN_LIB_OBJ): $(MAIN_SRC)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -DLLM_NO_MAIN -c $< -o $@
+	$(CC) $(CFLAGS) $(DEP_FLAGS) -DLLM_NO_MAIN -c $< -o $@
 
 $(UNITY_OBJ): tests/unity/unity.c tests/unity/unity.h
 	@mkdir -p $(dir $@)
-	$(CC) $(TEST_CFLAGS) -c tests/unity/unity.c -o $@
+	$(CC) $(TEST_CFLAGS) $(DEP_FLAGS) -c tests/unity/unity.c -o $@
+
+-include $(DEPS)
 
 $(TARGET): $(CORE_OBJS) $(MAIN_OBJ)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)

@@ -70,38 +70,40 @@ static int flag_to_key(const char *arg, char key[LLM_MAX_CONFIG_KEY_LEN]) {
     return 0;
 }
 
-int cli_parse(int argc, const char *const *argv, CLIOptions *opts) {
-    if (argc <= 0 || !argv || !opts) return -1;
-
-    cli_set_defaults(opts);
-    if (argc < 2 || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
-        cli_print_usage(argv[0]);
-        return 1;
-    }
-
-    int start = 1;
+/* Parse subcommand (train / generate / inspect). Returns 0 to parse flags, 1 if done, -1 on error. */
+static int parse_subcommand(int argc, const char *const *argv,
+                            CLIOptions *opts, int *out_start) {
+    *out_start = 1;
     if (strcmp(argv[1], "train") == 0) {
         opts->mode = MODE_TRAIN;
-        start = 2;
-    } else if (strcmp(argv[1], "generate") == 0) {
+        *out_start = 2;
+        return 0;
+    }
+    if (strcmp(argv[1], "generate") == 0) {
         opts->mode = MODE_GENERATE;
-        start = 2;
-    } else if (strcmp(argv[1], "inspect") == 0) {
+        *out_start = 2;
+        return 0;
+    }
+    if (strcmp(argv[1], "inspect") == 0) {
         opts->mode = MODE_INSPECT;
         if (argc < 3 ||
             llm_copy_str(opts->paths.model_path, sizeof(opts->paths.model_path), argv[2]) != 0) {
             fprintf(stderr, "[ERROR] Usage: %s inspect <model.bin | checkpoint.ckpt>\n", argv[0]);
             return -1;
         }
-        return 0;
-    } else if (argv[1][0] != '-') {
+        return 1;
+    }
+    if (argv[1][0] != '-') {
         fprintf(stderr,
                 "[ERROR] Unknown command '%s'. Expected train, generate, or inspect.\n",
                 argv[1]);
         return -1;
     }
+    return 0;
+}
 
-    /* Pass 1: apply --config file(s) first so explicit CLI flags always override them. */
+/* Pre-load --config files first so explicit CLI flags always override file values. */
+static int preload_config_files(int argc, const char *const *argv, int start, CLIOptions *opts) {
     for (int i = start; i < argc; i++) {
         if (strcmp(argv[i], "--config") != 0) continue;
 
@@ -117,8 +119,27 @@ int cli_parse(int argc, const char *const *argv, CLIOptions *opts) {
             return -1;
         }
     }
+    return 0;
+}
 
-    /* Pass 2: apply CLI flags in order. */
+int cli_parse(int argc, const char *const *argv, CLIOptions *opts) {
+    if (argc <= 0 || !argv || !opts) return -1;
+
+    cli_set_defaults(opts);
+    if (argc < 2 || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
+        cli_print_usage(argv[0]);
+        return 1;
+    }
+
+    int start  = 1;
+    int cmd_rc = parse_subcommand(argc, argv, opts, &start);
+    if (cmd_rc != 0) {
+        return (cmd_rc > 0) ? 0 : -1;
+    }
+    if (preload_config_files(argc, argv, start, opts) != 0) {
+        return -1;
+    }
+
     for (int i = start; i < argc; i++) {
         const char *arg = argv[i];
 
@@ -126,22 +147,10 @@ int cli_parse(int argc, const char *const *argv, CLIOptions *opts) {
             cli_print_usage(argv[0]);
             return 1;
         }
-        if (strcmp(arg, "--init-scratch") == 0) {
-            opts->init_scratch = 1;
-            continue;
-        }
-        if (strcmp(arg, "--shuffle") == 0) {
-            opts->train_cfg.shuffle = 1;
-            continue;
-        }
-        if (strcmp(arg, "--no-shuffle") == 0) {
-            opts->train_cfg.shuffle = 0;
-            continue;
-        }
-        if (strcmp(arg, "--config") == 0) {
-            i++; /* Already loaded in Pass 1. */
-            continue;
-        }
+        if (strcmp(arg, "--init-scratch") == 0) { opts->init_scratch = 1; continue; }
+        if (strcmp(arg, "--shuffle") == 0)      { opts->train_cfg.shuffle = 1; continue; }
+        if (strcmp(arg, "--no-shuffle") == 0)   { opts->train_cfg.shuffle = 0; continue; }
+        if (strcmp(arg, "--config") == 0)       { i++; continue; }
         if (strcmp(arg, "--prompt") == 0) {
             if (i + 1 >= argc ||
                 llm_copy_str(opts->prompt, sizeof(opts->prompt), argv[i + 1]) != 0) {

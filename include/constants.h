@@ -2,6 +2,10 @@
 #define LLM_CONSTANTS_H
 
 /* Central constants: binary protocol signatures, limits, math, and defaults. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#error "Binary .bin/.ckpt I/O requires a little-endian host."
+#endif
 
 /* Limits, permissions & units */
 #define LLM_MAX_PATH_LEN             1024

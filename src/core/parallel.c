@@ -4,6 +4,7 @@
 
 #include "parallel.h"
 #include "constants.h"
+#include "utils.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -16,13 +17,13 @@
 typedef struct {
     pthread_t       threads[LLM_PARALLEL_MAX_THREADS];
     int             worker_ids[LLM_PARALLEL_MAX_THREADS];
+    pthread_mutex_t dispatch_mutex; /* Serializes pool dispatch; trylock avoids nested deadlock */
     pthread_mutex_t mutex;
     pthread_cond_t  work_cond;
     pthread_cond_t  done_cond;
 
     int             initialized;
     int             stop;
-    int             in_parallel;
     int             num_threads;
     int             spawned_workers;
 
@@ -34,10 +35,20 @@ typedef struct {
     void           *ctx;
 } ThreadPool;
 
-static ThreadPool g_pool;
-static int        g_atexit_registered = 0;
+/* Lock order invariant: g_init_mutex -> g_pool.dispatch_mutex -> g_pool.mutex. */
+static pthread_mutex_t g_init_mutex        = PTHREAD_MUTEX_INITIALIZER;
+static ThreadPool      g_pool;
+static int             g_atexit_registered = 0;
 
 static int detect_num_threads(void) {
+    const char *env = getenv("LLM_NUM_THREADS");
+    if (env && env[0]) {
+        int requested = 0;
+        if (llm_parse_int(env, &requested) == 0 && requested >= 1) {
+            return (requested > LLM_PARALLEL_MAX_THREADS) ? LLM_PARALLEL_MAX_THREADS : requested;
+        }
+    }
+
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 1) return 1;
     if (ncpu > LLM_PARALLEL_MAX_THREADS) return LLM_PARALLEL_MAX_THREADS;
@@ -69,11 +80,11 @@ static void *worker_loop(void *arg) {
             break;
         }
 
-        seen_gen              = g_pool.generation;
-        LLMParallelFn fn      = g_pool.fn;
-        void         *ctx     = g_pool.ctx;
-        size_t        total   = g_pool.total_items;
-        int           active  = g_pool.active_threads;
+        seen_gen             = g_pool.generation;
+        LLMParallelFn fn     = g_pool.fn;
+        void         *ctx    = g_pool.ctx;
+        size_t        total  = g_pool.total_items;
+        int           active = g_pool.active_threads;
         pthread_mutex_unlock(&g_pool.mutex);
 
         if (worker_id < active) {
@@ -96,7 +107,8 @@ static void *worker_loop(void *arg) {
     return NULL;
 }
 
-static void pool_ensure_init(void) {
+/* Must be called with g_init_mutex held. */
+static void pool_ensure_init_locked(void) {
     if (g_pool.initialized) return;
 
     int target = detect_num_threads();
@@ -108,6 +120,7 @@ static void pool_ensure_init(void) {
         return;
     }
 
+    pthread_mutex_init(&g_pool.dispatch_mutex, NULL);
     pthread_mutex_init(&g_pool.mutex, NULL);
     pthread_cond_init(&g_pool.work_cond, NULL);
     pthread_cond_init(&g_pool.done_cond, NULL);
@@ -127,6 +140,7 @@ static void pool_ensure_init(void) {
     g_pool.initialized     = 1;
 
     if (spawned == 0) {
+        pthread_mutex_destroy(&g_pool.dispatch_mutex);
         pthread_mutex_destroy(&g_pool.mutex);
         pthread_cond_destroy(&g_pool.work_cond);
         pthread_cond_destroy(&g_pool.done_cond);
@@ -137,10 +151,10 @@ static void pool_ensure_init(void) {
 }
 
 int llm_parallel_num_threads(void) {
-    if (g_pool.initialized) {
-        return g_pool.num_threads;
-    }
-    return detect_num_threads();
+    pthread_mutex_lock(&g_init_mutex);
+    int n = g_pool.initialized ? g_pool.num_threads : detect_num_threads();
+    pthread_mutex_unlock(&g_init_mutex);
+    return n;
 }
 
 void llm_parallel_for(size_t total_items, size_t min_items_per_thread,
@@ -154,18 +168,21 @@ void llm_parallel_for(size_t total_items, size_t min_items_per_thread,
         return;
     }
 
-    pool_ensure_init();
-    if (g_pool.spawned_workers == 0 || g_pool.in_parallel) {
+    pthread_mutex_lock(&g_init_mutex);
+    pool_ensure_init_locked();
+    int can_dispatch = (g_pool.spawned_workers > 0 &&
+                        pthread_mutex_trylock(&g_pool.dispatch_mutex) == 0);
+    int num_threads  = g_pool.num_threads;
+    pthread_mutex_unlock(&g_init_mutex);
+
+    if (!can_dispatch) {
         fn(0, total_items, 0, ctx);
         return;
     }
 
-    int active = (max_useful < (size_t)g_pool.num_threads)
-               ? (int)max_useful
-               : g_pool.num_threads;
+    int active = (max_useful < (size_t)num_threads) ? (int)max_useful : num_threads;
 
     pthread_mutex_lock(&g_pool.mutex);
-    g_pool.in_parallel    = 1;
     g_pool.fn             = fn;
     g_pool.ctx            = ctx;
     g_pool.total_items    = total_items;
@@ -186,14 +203,21 @@ void llm_parallel_for(size_t total_items, size_t min_items_per_thread,
     while (g_pool.remaining > 0) {
         pthread_cond_wait(&g_pool.done_cond, &g_pool.mutex);
     }
-    g_pool.in_parallel = 0;
     pthread_mutex_unlock(&g_pool.mutex);
+
+    pthread_mutex_unlock(&g_pool.dispatch_mutex);
 }
 
 void llm_parallel_shutdown(void) {
-    if (!g_pool.initialized) return;
+    pthread_mutex_lock(&g_init_mutex);
+    if (!g_pool.initialized) {
+        pthread_mutex_unlock(&g_init_mutex);
+        return;
+    }
 
     if (g_pool.spawned_workers > 0) {
+        /* Wait for any active dispatch to complete before tearing down workers. */
+        pthread_mutex_lock(&g_pool.dispatch_mutex);
         pthread_mutex_lock(&g_pool.mutex);
         g_pool.stop = 1;
         pthread_cond_broadcast(&g_pool.work_cond);
@@ -202,13 +226,16 @@ void llm_parallel_shutdown(void) {
         for (int i = 0; i < g_pool.spawned_workers; i++) {
             pthread_join(g_pool.threads[i], NULL);
         }
+        pthread_mutex_unlock(&g_pool.dispatch_mutex);
 
+        pthread_mutex_destroy(&g_pool.dispatch_mutex);
         pthread_mutex_destroy(&g_pool.mutex);
         pthread_cond_destroy(&g_pool.work_cond);
         pthread_cond_destroy(&g_pool.done_cond);
     }
 
     memset(&g_pool, 0, sizeof(g_pool));
+    pthread_mutex_unlock(&g_init_mutex);
 }
 
 #else /* !USE_THREADS */
