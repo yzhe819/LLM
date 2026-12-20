@@ -51,8 +51,9 @@ void cli_print_usage(const char *prog_name) {
         "  --vocab-size <V>        Vocabulary size (default: %d, padded to mult of %d)\n"
         "  --max-seq-len <T>       Maximum context length (default: %d)\n\n"
         "Data & Tokenizer Options:\n"
-        "  --train-data <file>     Training token shard (.bin)\n"
-        "  --val-data <file>       Optional validation token shard (.bin)\n"
+        "  --train-data <glob>     Training token shard(s) (.bin or wildcard, e.g. data/*.bin)\n"
+        "  --val-data <glob>       Optional validation token shard(s) (.bin)\n"
+        "  --shuffle               Shuffle batches deterministically each epoch (--no-shuffle off)\n"
         "  --tokenizer <file>      Optional llm.c tokenizer.bin for decoded sampling\n"
         "  --merges <file>         Optional HuggingFace merges.txt for exact C BPE encoding\n\n"
         "Training & Safe-Stop Options:\n"
@@ -195,6 +196,14 @@ int cli_parse(int argc, const char *const *argv, CLIOptions *opts) {
         }
         if (strcmp(arg, "--init-scratch") == 0) {
             opts->init_scratch = 1;
+            continue;
+        }
+        if (strcmp(arg, "--shuffle") == 0) {
+            opts->train_cfg.shuffle = 1;
+            continue;
+        }
+        if (strcmp(arg, "--no-shuffle") == 0) {
+            opts->train_cfg.shuffle = 0;
             continue;
         }
 

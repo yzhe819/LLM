@@ -171,6 +171,7 @@ typedef enum {
 #define LLM_DEFAULT_SAMPLE_EVERY     0
 #define LLM_DEFAULT_SAMPLE_TOKENS    64
 #define LLM_DEFAULT_SAVE_EVERY       25
+#define LLM_DEFAULT_SHUFFLE          0
 #define LLM_DEFAULT_TRAIN_SEED       1337ULL
 
 /* Default sampling hyperparameters */

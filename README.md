@@ -31,11 +31,11 @@ make
 # Turn the included sample text into training data
 python3 tools/prepare_dataset.py --input data/sample.txt --out-dir data/sample_byte
 
-# Start training (press Ctrl+C anytime to pause and save)
+# Start training (press Ctrl+C anytime to pause and save; supports wildcards like "data/*.bin" & --shuffle)
 ./llm train --config configs/default.conf --init-scratch \
     --train-data data/sample_byte/train.bin \
     --tokenizer data/sample_byte/tokenizer.bin \
-    --steps 0 --checkpoint checkpoints/sample.ckpt
+    --shuffle --steps 0 --checkpoint checkpoints/sample.ckpt
 ```
 
 Want to continue later? Pick up right where you stopped:

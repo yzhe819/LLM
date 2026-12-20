@@ -101,12 +101,12 @@ static void test_main_train_val_sample_export_inspect_resume_and_generate(void) 
     TEST_ASSERT_EQUAL_INT(EXIT_SUCCESS, llm_run(3, ins_ckpt));
     TEST_ASSERT_EQUAL_INT(EXIT_SUCCESS, llm_run(3, ins_bin));
 
-    /* 3. Resume training from .ckpt up to step 6 */
+    /* 3. Resume training from .ckpt up to step 6 with deterministic shuffling */
     const char *resume_argv[] = {
         "llm", "train",
         "--resume", CKPT_PATH,
         "--train-data", TRAIN_BIN,
-        "-B", "2", "-T", "8", "--steps", "6",
+        "-B", "2", "-T", "8", "--steps", "6", "--shuffle",
         "--checkpoint", CKPT_PATH,
         "--stop-file",  STOP_FILE
     };

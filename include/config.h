@@ -35,6 +35,7 @@ typedef struct {
     int      sample_every;      /* Sample text every N steps (0 = disabled)      */
     int      sample_tokens;     /* Tokens generated per periodic sample          */
     int      save_every;        /* Auto-save resumable .ckpt every N steps       */
+    int      shuffle;           /* 1 = shuffle batches each epoch, 0 = sequential */
     uint64_t seed;              /* Random seed                                   */
 } TrainConfig;
 

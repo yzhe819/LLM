@@ -38,7 +38,7 @@ static void test_cli_parse_all_train_flags(void) {
         "--steps", "500", "--lr", "0.001", "--min-lr", "0.0001",
         "--warmup", "20", "--weight-decay", "0.05", "--grad-clip", "2.0",
         "--val-every", "10", "--sample-every", "50", "--sample-tokens", "32",
-        "--save-every", "100",
+        "--save-every", "100", "--shuffle",
         "--checkpoint", "c/run.ckpt", "--export", "c/weights.bin",
         "--stop-file", "c/STOP", "--seed", "777"
     };
@@ -75,23 +75,25 @@ static void test_cli_parse_all_train_flags(void) {
     TEST_ASSERT_EQUAL_INT(50,  opts.train_cfg.sample_every);
     TEST_ASSERT_EQUAL_INT(32,  opts.train_cfg.sample_tokens);
     TEST_ASSERT_EQUAL_INT(100, opts.train_cfg.save_every);
+    TEST_ASSERT_EQUAL_INT(1,   opts.train_cfg.shuffle);
     TEST_ASSERT_EQUAL_UINT64(777ULL, opts.train_cfg.seed);
 }
 
 static void test_cli_config_file_loaded_and_overridden_by_flags(void) {
     FILE *fp = FOPEN_CHECK(TMP_CONF, "w");
-    fprintf(fp, "layers = 8\nbatch_size = 16\nlr = 0.005\ncheckpoint = from_conf.ckpt\n");
+    fprintf(fp, "layers = 8\nbatch_size = 16\nlr = 0.005\nshuffle = 1\ncheckpoint = from_conf.ckpt\n");
     fclose(fp);
 
     /* CLI flag --batch-size passed BEFORE --config still overrides config file! */
     const char *argv[] = {
-        "llm", "train", "--batch-size", "2", "--config", TMP_CONF, "--lr", "0.0002"
+        "llm", "train", "--batch-size", "2", "--no-shuffle", "--config", TMP_CONF, "--lr", "0.0002"
     };
     CLIOptions opts;
     TEST_ASSERT_EQUAL_INT(0, cli_parse((int)(sizeof(argv)/sizeof(argv[0])), argv, &opts));
 
     TEST_ASSERT_EQUAL_INT(8, opts.model_cfg.num_layers);          /* from config file */
     TEST_ASSERT_EQUAL_INT(2, opts.train_cfg.batch_size);          /* overridden by CLI */
+    TEST_ASSERT_EQUAL_INT(0, opts.train_cfg.shuffle);             /* overridden by --no-shuffle */
     TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.0002f, opts.train_cfg.learning_rate); /* overridden by CLI */
     TEST_ASSERT_EQUAL_STRING("from_conf.ckpt", opts.paths.checkpoint_path);
 }

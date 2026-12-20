@@ -52,6 +52,7 @@ void config_init_defaults(GPT2Config *model, TrainConfig *train,
             .sample_every      = LLM_DEFAULT_SAMPLE_EVERY,
             .sample_tokens     = LLM_DEFAULT_SAMPLE_TOKENS,
             .save_every        = LLM_DEFAULT_SAVE_EVERY,
+            .shuffle           = LLM_DEFAULT_SHUFFLE,
             .seed              = LLM_DEFAULT_TRAIN_SEED
         };
     }
@@ -120,6 +121,7 @@ int config_load_file(const char *filepath, GPT2Config *model, TrainConfig *train
         {"sample_every",   CFG_INT,   &t->sample_every,      0},
         {"sample_tokens",  CFG_INT,   &t->sample_tokens,     0},
         {"save_every",     CFG_INT,   &t->save_every,        0},
+        {"shuffle",        CFG_INT,   &t->shuffle,           0},
         {"seed",           CFG_U64,   &t->seed,              0},
         /* Sampling hyperparameters */
         {"max_tokens",     CFG_INT,   &s->max_new_tokens,    0},

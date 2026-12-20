@@ -177,9 +177,15 @@ static int run_train_mode(const CLIOptions *opts) {
         gpt2_free(&model);
         return EXIT_FAILURE;
     }
+    if (opts->train_cfg.shuffle) {
+        dataloader_set_shuffle(&train_loader, 1, opts->train_cfg.seed);
+    }
     if (state.data_pos > 0) dataloader_seek(&train_loader, (size_t)state.data_pos);
-    printf("Training Data     : %s (%zu tokens, %zu batches/epoch)\n",
-           train_loader.filepath, train_loader.num_tokens, train_loader.num_batches);
+    printf("Training Data     : %s (%zu shard%s, %zu tokens, %zu batches/epoch%s)\n",
+           train_loader.filepath, train_loader.num_shards,
+           train_loader.num_shards == 1 ? "" : "s",
+           train_loader.num_tokens, train_loader.num_batches,
+           train_loader.shuffle ? ", shuffled" : "");
 
     int has_val = opts->paths.val_data_path[0]
                && (dataloader_init(&val_loader, opts->paths.val_data_path, B, T) == 0);
