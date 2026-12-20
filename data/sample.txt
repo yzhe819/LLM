@@ -1,0 +1,55 @@
+Once upon a time in a quiet valley surrounded by snow-capped peaks, there lived a clockmaker who believed every great machine should be built from simple pieces that any apprentice could understand.
+
+Each gear inside his workshop had one clear job. One spring held tension; one escapement counted time; one dial showed the hour. Whenever a clock stopped, nobody needed to guess which part had failed, because every component sat cleanly in its own place.
+
+One autumn morning, a young student arrived carrying a notebook full of questions about language and memory. "How can a machine learn to predict the next word in a sentence?" she asked, opening her pages to sketches of tables and waves.
+
+The clockmaker smiled and set a small brass wheel on the bench. "First," he said, "you turn symbols into numbers. Every token receives a coordinate in space, and every position in the sentence receives a marker so order is never lost."
+
+"Next," he continued, "the tokens listen to what came before them. That is attention: each position looks backward across the past, weighs what matters most, and gathers context without ever peeking into the future."
+
+"Then each position thinks on its own through a feed-forward layer, adds its insight back onto the residual stream, and repeats the pattern across several blocks. At the end, the network predicts a probability for every possible next token."
+
+"And how does it learn?" the student asked.
+
+"By measuring surprise," the clockmaker answered. "Cross-entropy loss measures how surprised the model was by the true next token. Backpropagation walks backward through every single gear, telling each weight whether to nudge slightly higher or slightly lower. AdamW steps carefully, remembering both the direction and the scale of past updates."
+
+"What if the power fails, or we want to pause our work and return tomorrow?" she asked.
+
+"Then you never overwrite a finished piece while carving a new one," he replied. "Write your checkpoint to a temporary file, flush it completely to disk, and swap it into place atomically. Save not only the weights, but also the optimizer moments, the step counter, and the exact position in the book you were reading. When you return, you continue from the very next batch as if you had never paused."
+
+The student nodded and wrote down three golden rules at the front of her notebook:
+1. Keep every file focused on one single idea so any reader can trace forward and backward passes without confusion.
+2. Verify every gradient against finite differences before trusting a single training run.
+3. Make stopping and resuming safe at any instant, and keep binary formats clean and portable so pretrained models can always be imported and shared.
+
+Season after season, the workshop grew quiet and steady. Small models learned short rhymes in seconds; larger pretrained models imported from afar adapted smoothly to new stories; and every experiment could be paused with a single keystroke and resumed without losing a single step of progress.
+
+First Citizen:
+Before we proceed any further, hear me speak.
+
+All:
+Speak, speak.
+
+First Citizen:
+You are all resolved rather to build clean software than to fight tangled code?
+
+All:
+Resolved, resolved!
+
+First Citizen:
+Then let every module serve one clear purpose: embeddings map tokens to vectors, layer normalization steadies the stream, matrix multiplication projects representations, causal self-attention mixes past context, GELU introduces smooth nonlinearity, residual connections preserve gradient flow, and cross-entropy guides learning step by step.
+
+Second Citizen:
+And when we press Control-C in the middle of training?
+
+First Citizen:
+The signal handler catches the request cleanly, finishes the active step without tearing a single tensor, writes the full resumable checkpoint atomically to disk, and prints the exact command to pick up right where we stopped.
+
+Second Citizen:
+What if we wish to bring in a model downloaded from online, or a model we trained ourselves elsewhere?
+
+First Citizen:
+Our tools read HuggingFace safetensors directly with zero heavy dependencies, transpose Conv1D weights accurately into standard row-major layout, export the matching binary tokenizer, and produce a clean llm.c model file ready for immediate generation or fine-tuning.
+
+Thus the workshop ran with clarity, discipline, and craft. Every test passed; every gradient matched its numerical derivative; every checkpoint restored bit-for-bit identical loss curves; and anyone who opened the folder could read the entire transformer from top to bottom in an afternoon.

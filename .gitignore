@@ -1,0 +1,14 @@
+build/
+llm
+*.o
+*.tmp
+*.part
+__pycache__/
+*.pyc
+checkpoints/*.ckpt
+checkpoints/*.bin
+checkpoints/STOP
+models/
+data/sample_byte/
+data/prepared/
+.DS_Store
