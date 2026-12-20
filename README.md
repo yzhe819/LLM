@@ -31,11 +31,12 @@ make                # macOS uses Apple Accelerate automatically; on Linux use `m
 # Turn the included sample text into training data
 python3 tools/prepare_dataset.py --input data/sample.txt --out-dir data/sample_byte
 
-# Start training (press Ctrl+C anytime to pause and save; supports wildcards, --shuffle, --grad-accum)
+# Start training (press Ctrl+C anytime to pause and save; supports wildcards, --shuffle, --grad-accum, --log-file)
 ./llm train --config configs/default.conf --init-scratch \
     --train-data data/sample_byte/train.bin \
     --tokenizer data/sample_byte/tokenizer.bin \
-    --shuffle --grad-accum 2 --steps 0 --checkpoint checkpoints/sample.ckpt
+    --shuffle --grad-accum 2 --log-file checkpoints/train.csv \
+    --steps 0 --checkpoint checkpoints/sample.ckpt
 ```
 
 Want to continue later? Pick up right where you stopped:
@@ -80,7 +81,7 @@ llm/
 │
 ├── src/nn/          The 7 core neural network layers (attention, embeddings, math)
 ├── src/model/       How those layers connect into GPT-2 + fast generation cache
-├── src/train/       How the model learns and saves/loads checkpoints safely
+├── src/train/       How the model learns, logs CSV metrics, and saves checkpoints safely
 ├── src/infer/       How the model chooses the next word when writing text
 ├── src/data/        Reading datasets and converting text to/from tokens
 ├── src/cli/         Command-line app (`train`, `generate`, `inspect`)

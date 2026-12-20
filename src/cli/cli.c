@@ -73,6 +73,7 @@ void cli_print_usage(const char *prog_name) {
         "  --checkpoint <path>     Resumable checkpoint path (default: %s)\n"
         "  --export <path.bin>     Also export standalone llm.c .bin weights when done/stopped\n"
         "  --stop-file <path>      Touch this file to stop cleanly (default: %s)\n"
+        "  --log-file <path.csv>   Optional CSV file for step/loss metrics logging\n"
         "  --seed <uint64>         Random seed (default: %llu)\n\n"
         "Generation Options (with `generate`):\n"
         "  --prompt <text>         Prompt text to continue\n"
@@ -162,6 +163,7 @@ int cli_parse(int argc, const char *const *argv, CLIOptions *opts) {
         {"--checkpoint",    NULL, OPT_STR,   opts->paths.checkpoint_path,        sizeof(opts->paths.checkpoint_path)},
         {"--export",        NULL, OPT_STR,   opts->paths.export_path,            sizeof(opts->paths.export_path)},
         {"--stop-file",     NULL, OPT_STR,   opts->paths.stop_file_path,         sizeof(opts->paths.stop_file_path)},
+        {"--log-file",      NULL, OPT_STR,   opts->paths.log_file_path,          sizeof(opts->paths.log_file_path)},
         {"--prompt",        NULL, OPT_STR,   opts->prompt,                       sizeof(opts->prompt)},
         {"--layers",        NULL, OPT_INT,   &opts->model_cfg.num_layers,        0},
         {"--heads",         NULL, OPT_INT,   &opts->model_cfg.num_heads,         0},

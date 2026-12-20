@@ -40,7 +40,7 @@ static void test_cli_parse_all_train_flags(void) {
         "--val-every", "10", "--sample-every", "50", "--sample-tokens", "32",
         "--save-every", "100", "--shuffle",
         "--checkpoint", "c/run.ckpt", "--export", "c/weights.bin",
-        "--stop-file", "c/STOP", "--seed", "777"
+        "--stop-file", "c/STOP", "--log-file", "c/metrics.csv", "--seed", "777"
     };
     int argc = (int)(sizeof(argv) / sizeof(argv[0]));
 
@@ -62,6 +62,7 @@ static void test_cli_parse_all_train_flags(void) {
     TEST_ASSERT_EQUAL_STRING("c/run.ckpt",    opts.paths.checkpoint_path);
     TEST_ASSERT_EQUAL_STRING("c/weights.bin", opts.paths.export_path);
     TEST_ASSERT_EQUAL_STRING("c/STOP",        opts.paths.stop_file_path);
+    TEST_ASSERT_EQUAL_STRING("c/metrics.csv", opts.paths.log_file_path);
 
     TEST_ASSERT_EQUAL_INT(8,   opts.train_cfg.batch_size);
     TEST_ASSERT_EQUAL_INT(128, opts.train_cfg.seq_len);

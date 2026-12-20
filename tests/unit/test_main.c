@@ -21,6 +21,7 @@ static const char *TOK_BIN    = "build/test_main_tok.bin";
 static const char *CKPT_PATH  = "build/test_main_run.ckpt";
 static const char *EXPORT_BIN = "build/test_main_export.bin";
 static const char *STOP_FILE  = "build/test_main_STOP";
+static const char *LOG_CSV    = "build/test_main_log.csv";
 
 static void create_test_assets(void) {
     /* Synthetic train & val shards (vocab 16) */
@@ -63,6 +64,7 @@ void setUp(void) {
     remove(CKPT_PATH);
     remove(EXPORT_BIN);
     remove(STOP_FILE);
+    remove(LOG_CSV);
 }
 
 void tearDown(void) {
@@ -72,6 +74,7 @@ void tearDown(void) {
     remove(CKPT_PATH);
     remove(EXPORT_BIN);
     remove(STOP_FILE);
+    remove(LOG_CSV);
 }
 
 static void test_main_train_val_sample_export_inspect_resume_and_generate(void) {
@@ -88,12 +91,14 @@ static void test_main_train_val_sample_export_inspect_resume_and_generate(void) 
         "--save-every", "2",
         "--checkpoint", CKPT_PATH,
         "--export",     EXPORT_BIN,
-        "--stop-file",  STOP_FILE
+        "--stop-file",  STOP_FILE,
+        "--log-file",   LOG_CSV
     };
     TEST_ASSERT_EQUAL_INT(EXIT_SUCCESS,
                           llm_run((int)(sizeof(train_argv)/sizeof(train_argv[0])), train_argv));
     TEST_ASSERT_EQUAL_INT(1, llm_file_exists(CKPT_PATH));
     TEST_ASSERT_EQUAL_INT(1, llm_file_exists(EXPORT_BIN));
+    TEST_ASSERT_EQUAL_INT(1, llm_file_exists(LOG_CSV));
 
     /* 2. Inspect both .ckpt and .bin */
     const char *ins_ckpt[] = {"llm", "inspect", CKPT_PATH};
@@ -108,7 +113,8 @@ static void test_main_train_val_sample_export_inspect_resume_and_generate(void) 
         "--train-data", TRAIN_BIN,
         "-B", "2", "-T", "8", "--grad-accum", "2", "--steps", "6", "--shuffle",
         "--checkpoint", CKPT_PATH,
-        "--stop-file",  STOP_FILE
+        "--stop-file",  STOP_FILE,
+        "--log-file",   LOG_CSV
     };
     TEST_ASSERT_EQUAL_INT(EXIT_SUCCESS,
                           llm_run((int)(sizeof(resume_argv)/sizeof(resume_argv[0])), resume_argv));
@@ -122,7 +128,8 @@ static void test_main_train_val_sample_export_inspect_resume_and_generate(void) 
         "--train-data", TRAIN_BIN,
         "-B", "2", "-T", "8", "--steps", "10",
         "--checkpoint", CKPT_PATH,
-        "--stop-file",  STOP_FILE
+        "--stop-file",  STOP_FILE,
+        "--log-file",   LOG_CSV
     };
     TEST_ASSERT_EQUAL_INT(EXIT_SUCCESS,
                           llm_run((int)(sizeof(ft_argv)/sizeof(ft_argv[0])), ft_argv));

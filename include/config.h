@@ -58,6 +58,7 @@ typedef struct {
     char checkpoint_path[LLM_MAX_PATH_LEN];
     char export_path[LLM_MAX_PATH_LEN];
     char stop_file_path[LLM_MAX_PATH_LEN];
+    char log_file_path[LLM_MAX_PATH_LEN];
 } PathConfig;
 
 /* Round vocab_size up to a multiple of `align`. */

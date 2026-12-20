@@ -57,6 +57,7 @@ CORE_SRCS := \
 	src/data/dataloader.c \
 	src/data/tokenizer.c \
 	src/train/checkpoint.c \
+	src/train/logger.c \
 	src/train/optimizer.c \
 	src/infer/sampler.c \
 	src/cli/cli.c
@@ -75,6 +76,7 @@ UNIT_TESTS := \
 	test_gelu \
 	test_kv_cache \
 	test_layernorm \
+	test_logger \
 	test_matmul \
 	test_model \
 	test_optimizer \
@@ -145,7 +147,7 @@ $(PARITY_BIN): tests/parity/gpt2_parity_runner.c $(CORE_OBJS) | $(TEST_DIR)
 test-c: $(TEST_BINS)
 	@set -e; \
 	for bin in $(TEST_BINS); do ./$$bin; done; \
-	echo "\nALL 22 C UNITY TEST SUITES PASSED!"
+	echo "\nALL 23 C UNITY TEST SUITES PASSED!"
 
 test-py: $(TARGET)
 	python3 tests/integration/test_tools.py
@@ -176,7 +178,7 @@ sanitize: | $(SAN_DIR)
 	done; \
 	$(CC) $(SAN_CFLAGS) tests/unit/test_main.c $$SAN_OBJS $(SAN_DIR)/main_lib.o $(SAN_DIR)/unity.o -o $(SAN_DIR)/test_main $(SAN_LDFLAGS); \
 	$(SAN_ENV) $(SAN_DIR)/test_main > /dev/null; \
-	echo "ALL 22 C UNITY SUITES PASSED UNDER SANITIZERS ($(SAN_FLAGS))!"
+	echo "ALL 23 C UNITY SUITES PASSED UNDER SANITIZERS ($(SAN_FLAGS))!"
 
 asan:
 	$(MAKE) SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" sanitize

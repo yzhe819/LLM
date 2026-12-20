@@ -3,6 +3,7 @@
 #include "cli.h"
 #include "constants.h"
 #include "dataloader.h"
+#include "logger.h"
 #include "model.h"
 #include "optimizer.h"
 #include "sampler.h"
@@ -202,6 +203,15 @@ static int run_train_mode(const CLIOptions *opts) {
     Tokenizer tok = {0};
     if (opts->paths.tokenizer_path[0]) tokenizer_init(&tok, opts->paths.tokenizer_path);
 
+    TrainLogger logger;
+    if (logger_init(&logger, opts->paths.log_file_path, state.step > 0) != 0) {
+        tokenizer_free(&tok);
+        if (has_val) dataloader_free(&val_loader);
+        dataloader_free(&train_loader);
+        gpt2_free(&model);
+        return EXIT_FAILURE;
+    }
+
     signal_handler_install(opts->paths.stop_file_path);
     printf("Checkpoint Path   : %s (auto-save every %d steps & on stop)\n",
            opts->paths.checkpoint_path, opts->train_cfg.save_every);
@@ -226,6 +236,7 @@ static int run_train_mode(const CLIOptions *opts) {
 
         double t0 = llm_time_sec();
         int next_step = state.step + 1;
+        float step_val_loss = -1.0f;
 
         if (has_val && tc->val_every > 0 && (state.step == 0 || state.step % tc->val_every == 0)) {
             float vloss = evaluate_validation(&model, &val_loader, tc->val_batches);
@@ -233,6 +244,7 @@ static int run_train_mode(const CLIOptions *opts) {
                 exit_code = EXIT_FAILURE;
                 break;
             }
+            step_val_loss = vloss;
             printf("[VAL]  step %5d | val_loss %.6f\n", state.step, vloss);
             fflush(stdout);
         }
@@ -274,6 +286,8 @@ static int run_train_mode(const CLIOptions *opts) {
         double dt_s = llm_time_sec() - t0;
         double tok_s = (dt_s > 0.0)
                      ? ((double)((size_t)B * (size_t)T * (size_t)grad_accum) / dt_s) : 0.0;
+        logger_log_step(&logger, state.step, state.last_loss, step_val_loss,
+                        lr, grad_norm, dt_s * LLM_MS_PER_SEC, tok_s);
         printf("step %5d | loss %.6f | lr %.2e | grad_norm %.3f | %.1f ms (%.0f tok/s)\n",
                state.step, state.last_loss, lr, grad_norm, dt_s * LLM_MS_PER_SEC, tok_s);
         fflush(stdout);
@@ -298,6 +312,7 @@ static int run_train_mode(const CLIOptions *opts) {
     }
     signal_cleanup_stop_file();
 
+    logger_close(&logger);
     tokenizer_free(&tok);
     if (has_val) dataloader_free(&val_loader);
     dataloader_free(&train_loader);

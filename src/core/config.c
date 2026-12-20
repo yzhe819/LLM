@@ -140,7 +140,8 @@ int config_load_file(const char *filepath, GPT2Config *model, TrainConfig *train
         {"merges",         CFG_STR,   p->merges_path,        sizeof(p->merges_path)},
         {"checkpoint",     CFG_STR,   p->checkpoint_path,    sizeof(p->checkpoint_path)},
         {"export",         CFG_STR,   p->export_path,        sizeof(p->export_path)},
-        {"stop_file",      CFG_STR,   p->stop_file_path,     sizeof(p->stop_file_path)}
+        {"stop_file",      CFG_STR,   p->stop_file_path,     sizeof(p->stop_file_path)},
+        {"log_file",       CFG_STR,   p->log_file_path,      sizeof(p->log_file_path)}
     };
     const int n_entries = (int)(sizeof(table) / sizeof(table[0]));
 

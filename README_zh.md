@@ -31,11 +31,12 @@ make                # macOS 自动启用 Accelerate 加速；Linux 可使用 `ma
 # 将示例文本转换为训练数据
 python3 tools/prepare_dataset.py --input data/sample.txt --out-dir data/sample_byte
 
-# 开始训练（随时按 Ctrl+C 安全暂停保存；支持多分片通配符、--shuffle 洗牌与 --grad-accum 梯度累积）
+# 开始训练（随时按 Ctrl+C 安全暂停保存；支持多分片通配符、--shuffle 洗牌、--grad-accum 梯度累积与 --log-file CSV 日志）
 ./llm train --config configs/default.conf --init-scratch \
     --train-data data/sample_byte/train.bin \
     --tokenizer data/sample_byte/tokenizer.bin \
-    --shuffle --grad-accum 2 --steps 0 --checkpoint checkpoints/sample.ckpt
+    --shuffle --grad-accum 2 --log-file checkpoints/train.csv \
+    --steps 0 --checkpoint checkpoints/sample.ckpt
 ```
 
 想继续训练？直接从上次停下的地方恢复：
@@ -80,7 +81,7 @@ llm/
 │
 ├── src/nn/          组成神经网络的 7 个基础计算层（注意力、嵌入、归一化等）
 ├── src/model/       如何把各层拼装成 GPT-2，以及加速生成的缓存
-├── src/train/       模型如何更新参数，以及安全保存/恢复训练进度
+├── src/train/       模型如何更新参数、记录 CSV 训练指标以及安全保存/恢复进度
 ├── src/infer/       生成文本时如何挑选下一个词
 ├── src/data/        读取训练数据，以及文字与数字（Token）的互转
 ├── src/cli/         命令行入口（`train`、`generate`、`inspect`）
