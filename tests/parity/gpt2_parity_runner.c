@@ -7,72 +7,131 @@
 
 #include <stdlib.h>
 
-/* C parity runner invoked by tests/parity/test_gpt2_parity.py. */
+/* C numerical parity runner invoked by tests/parity/test_gpt2_parity.py. */
 
-int main(int argc, char **argv) {
-    if (argc < 8) return EXIT_FAILURE;
+enum {
+    PARITY_ARG_MODEL       = 1,
+    PARITY_ARG_TOKENIZER   = 2,
+    PARITY_ARG_MERGES      = 3,
+    PARITY_ARG_PROMPT      = 4,
+    PARITY_ARG_LOGITS_OUT  = 5,
+    PARITY_ARG_FIRST_TOKEN = 6,
+    PARITY_MIN_TOKEN_COUNT = 2,
+    PARITY_MAX_TOKEN_COUNT = 64,
+    PARITY_MIN_ARGC        = PARITY_ARG_FIRST_TOKEN + PARITY_MIN_TOKEN_COUNT
+};
 
-    int seq_len = argc - 6;
-    if (seq_len < 2 || seq_len > 64) return EXIT_FAILURE;
-
-    int tokens[64];
-    for (int i = 0; i < seq_len; i++) {
-        if (llm_parse_int(argv[6 + i], &tokens[i]) != 0) {
-            return EXIT_FAILURE;
+static LlmStatus parse_cli_token_sequence(int argc, char **argv,
+                                          int out_tokens[PARITY_MAX_TOKEN_COUNT],
+                                          int *out_count) {
+    if (argc < PARITY_MIN_ARGC) {
+        return LLM_STATUS_ERROR;
+    }
+    int token_count = argc - PARITY_ARG_FIRST_TOKEN;
+    if (token_count < PARITY_MIN_TOKEN_COUNT || token_count > PARITY_MAX_TOKEN_COUNT) {
+        return LLM_STATUS_ERROR;
+    }
+    for (int idx = 0; idx < token_count; idx++) {
+        if (llm_parse_int(argv[PARITY_ARG_FIRST_TOKEN + idx], &out_tokens[idx]) != LLM_STATUS_OK) {
+            return LLM_STATUS_ERROR;
         }
     }
+    *out_count = token_count;
+    return LLM_STATUS_OK;
+}
 
-    GPT2       model = {0};
-    Tokenizer  tok   = {0};
-    BPEEncoder bpe   = {0};
-    KVCache    cache = {0};
-    FILE      *fp    = NULL;
-    int        rc    = EXIT_FAILURE;
-
-    if (checkpoint_load_weights(&model, argv[1]) != 0) goto cleanup;
-    if (tokenizer_init(&tok, argv[2]) != 0) goto cleanup;
-    if (bpe_init(&bpe, &tok, argv[3]) != 0) goto cleanup;
-
-    /* 1. Emit pure-C BPE tokenization of the prompt. */
-    int encoded[64];
-    int num_encoded = bpe_encode(&bpe, argv[4], encoded, 64);
+static LlmStatus emit_bpe_prompt_tokens(const BPEEncoder *encoder, const char *prompt) {
+    int encoded_ids[PARITY_MAX_TOKEN_COUNT] = {0};
+    int num_encoded = bpe_encode(encoder, prompt, encoded_ids, PARITY_MAX_TOKEN_COUNT);
+    if (num_encoded < 0) {
+        return LLM_STATUS_ERROR;
+    }
     printf("BPE_TOKENS");
-    for (int i = 0; i < num_encoded; i++) {
-        printf(" %d", encoded[i]);
+    for (int idx = 0; idx < num_encoded; idx++) {
+        printf(" %d", encoded_ids[idx]);
     }
     printf("\n");
+    return LLM_STATUS_OK;
+}
 
-    /* 2. Run full-sequence forward pass and emit mean loss + logits. */
-    int T  = seq_len - 1;
-    int V  = model.config.vocab_size;
-    int Vp = model.config.padded_vocab_size;
-    if (gpt2_forward(&model, tokens, tokens + 1, 1, T) != 0) goto cleanup;
-    printf("LOSS %.8f\n", model.mean_loss);
+static LlmStatus dump_forward_and_kv_logits(GPT2 *model, KVCache *cache,
+                                            const int *token_sequence, int eval_seq_len,
+                                            const char *logits_out_path) {
+    const int *target_tokens = token_sequence + LLM_CAUSAL_TARGET_OFFSET;
+    if (gpt2_forward(model, token_sequence, target_tokens,
+                     LLM_INFER_BATCH_ONE, eval_seq_len) != LLM_STATUS_OK) {
+        return LLM_STATUS_ERROR;
+    }
+    printf("LOSS %.8f\n", (double)model->mean_loss);
 
-    fp = fopen(argv[5], "wb");
-    if (!fp) goto cleanup;
-
-    for (int t = 0; t < T; t++) {
-        const float *row = model.acts.logits + (size_t)t * (size_t)Vp;
-        if (fwrite(row, sizeof(float), (size_t)V, fp) != (size_t)V) goto cleanup;
+    FILE *logits_file = fopen(logits_out_path, "wb");
+    if (!logits_file) {
+        return LLM_STATUS_ERROR;
     }
 
-    /* 3. Run token-by-token KV-cached forward pass and append its logits. */
-    if (kv_cache_init(&cache, model.config) != 0) goto cleanup;
-    for (int t = 0; t < T; t++) {
-        const float *logits = gpt2_forward_step(&model, &cache, tokens[t], t);
-        if (!logits || fwrite(logits, sizeof(float), (size_t)V, fp) != (size_t)V) {
-            goto cleanup;
+    size_t vocab_size        = (size_t)model->config.vocab_size;
+    size_t padded_vocab_size = (size_t)model->config.padded_vocab_size;
+    for (int pos = 0; pos < eval_seq_len; pos++) {
+        const float *logit_row = model->acts.logits + (size_t)pos * padded_vocab_size;
+        if (fwrite(logit_row, sizeof(float), vocab_size, logits_file) != vocab_size) {
+            fclose(logits_file);
+            return LLM_STATUS_ERROR;
         }
     }
 
-    rc = EXIT_SUCCESS;
+    if (kv_cache_init(cache, model->config) != LLM_STATUS_OK) {
+        fclose(logits_file);
+        return LLM_STATUS_ERROR;
+    }
+    for (int pos = 0; pos < eval_seq_len; pos++) {
+        const float *step_logits = gpt2_forward_step(model, cache, token_sequence[pos], pos);
+        if (!step_logits ||
+            fwrite(step_logits, sizeof(float), vocab_size, logits_file) != vocab_size) {
+            fclose(logits_file);
+            return LLM_STATUS_ERROR;
+        }
+    }
+
+    return (fclose(logits_file) == 0) ? LLM_STATUS_OK : LLM_STATUS_ERROR;
+}
+
+int main(int argc, char **argv) {
+    int token_sequence[PARITY_MAX_TOKEN_COUNT] = {0};
+    int token_count                            = 0;
+    if (parse_cli_token_sequence(argc, argv, token_sequence, &token_count) != LLM_STATUS_OK) {
+        return EXIT_FAILURE;
+    }
+
+    GPT2       model     = {0};
+    Tokenizer  tokenizer = {0};
+    BPEEncoder encoder   = {0};
+    KVCache    cache     = {0};
+    int        exit_code = EXIT_FAILURE;
+
+    if (checkpoint_load_weights(&model, argv[PARITY_ARG_MODEL]) != LLM_STATUS_OK) {
+        goto cleanup;
+    }
+    if (tokenizer_init(&tokenizer, argv[PARITY_ARG_TOKENIZER]) != LLM_STATUS_OK) {
+        goto cleanup;
+    }
+    if (bpe_init(&encoder, &tokenizer, argv[PARITY_ARG_MERGES]) != LLM_STATUS_OK) {
+        goto cleanup;
+    }
+    if (emit_bpe_prompt_tokens(&encoder, argv[PARITY_ARG_PROMPT]) != LLM_STATUS_OK) {
+        goto cleanup;
+    }
+
+    int eval_seq_len = token_count - LLM_CAUSAL_TARGET_OFFSET;
+    if (dump_forward_and_kv_logits(&model, &cache, token_sequence, eval_seq_len,
+                                   argv[PARITY_ARG_LOGITS_OUT]) != LLM_STATUS_OK) {
+        goto cleanup;
+    }
+    exit_code = EXIT_SUCCESS;
 
 cleanup:
-    if (fp) fclose(fp);
     kv_cache_free(&cache);
-    bpe_free(&bpe);
-    tokenizer_free(&tok);
+    bpe_free(&encoder);
+    tokenizer_free(&tokenizer);
     gpt2_free(&model);
-    return rc;
+    return exit_code;
 }

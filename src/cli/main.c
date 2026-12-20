@@ -15,139 +15,219 @@
 
 /* Top-level CLI dispatcher for `inspect`, `generate`, and `train`. */
 
-static int validate_train_hparams(const TrainConfig *tc) {
-    if (tc->grad_accum_steps <= 0 || tc->max_steps < 0 || tc->learning_rate < 0.0f ||
-        tc->beta1 <= 0.0f || tc->beta1 >= 1.0f ||
-        tc->beta2 <= 0.0f || tc->beta2 >= 1.0f ||
-        tc->eps <= 0.0f) {
+enum {
+    NO_SAVED_STEP = -1
+};
+
+typedef struct {
+    float grad_norm;
+    float learning_rate;
+} TrainStepMetrics;
+
+typedef struct {
+    GPT2          model;
+    TrainingState state;
+    DataLoader    train_loader;
+    DataLoader    val_loader;
+    Tokenizer     tokenizer;
+    TrainLogger   logger;
+    bool          has_val_loader;
+} TrainerContext;
+
+static LlmStatus validate_train_hyperparameters(const TrainConfig *config) {
+    if (config->batch_size <= 0 || config->seq_len <= 0 ||
+        config->grad_accum_steps <= 0 || config->max_steps < 0 ||
+        config->learning_rate < 0.0f || config->min_learning_rate < 0.0f ||
+        config->warmup_steps < 0 ||
+        config->beta1 <= 0.0f || config->beta1 >= 1.0f ||
+        config->beta2 <= 0.0f || config->beta2 >= 1.0f ||
+        config->epsilon <= 0.0f ||
+        config->weight_decay < 0.0f || config->max_grad_norm < 0.0f ||
+        config->val_every < 0 || config->sample_every < 0 || config->save_every < 0) {
         fprintf(stderr, "[ERROR] Invalid training hyperparameters.\n");
-        return -1;
+        return LLM_STATUS_ERROR;
     }
-    return 0;
+    return LLM_STATUS_OK;
 }
 
-static float evaluate_validation(GPT2 *model, DataLoader *val_dl, int val_batches) {
-    dataloader_reset(val_dl);
+static float evaluate_validation_loss(GPT2 *model, DataLoader *val_loader,
+                                      int requested_batches) {
+    dataloader_reset(val_loader);
 
-    int batches = val_batches;
-    if ((size_t)batches > val_dl->num_batches) {
-        batches = (int)val_dl->num_batches;
+    int num_batches = requested_batches;
+    if (num_batches <= 0) {
+        num_batches = 1;
     }
-    if (batches <= 0) {
-        batches = 1;
+    if ((size_t)num_batches > val_loader->num_batches) {
+        num_batches = (int)val_loader->num_batches;
     }
 
     float loss_sum = 0.0f;
-    for (int i = 0; i < batches; i++) {
-        dataloader_next_batch(val_dl);
-        if (gpt2_forward(model, val_dl->inputs, val_dl->targets,
-                         val_dl->batch_size, val_dl->seq_len) != 0) {
+    for (int batch_idx = 0; batch_idx < num_batches; batch_idx++) {
+        dataloader_next_batch(val_loader);
+        if (gpt2_forward(model, val_loader->inputs, val_loader->targets,
+                         val_loader->batch_size, val_loader->seq_len) != LLM_STATUS_OK) {
             return LLM_LOSS_NONE;
         }
         loss_sum += model->mean_loss;
     }
-    return loss_sum / (float)batches;
+    return loss_sum / (float)num_batches;
 }
 
-static int maybe_eval_and_sample(GPT2 *model, DataLoader *val_dl, int has_val,
-                                 const Tokenizer *tok, const CLIOptions *opts,
-                                 TrainingState *state, float *out_val_loss) {
-    const TrainConfig *tc = &opts->train_cfg;
+static LlmStatus maybe_run_validation(TrainerContext *trainer, const TrainConfig *config,
+                                      float *out_val_loss) {
     *out_val_loss = LLM_LOSS_NONE;
-
-    if (has_val && tc->val_every > 0 &&
-        (state->step == 0 || state->step % tc->val_every == 0)) {
-        float val_loss = evaluate_validation(model, val_dl, tc->val_batches);
-        if (val_loss < 0.0f) return -1;
-        *out_val_loss = val_loss;
-        printf("[VAL]  step %5d | val_loss %.6f\n", state->step, val_loss);
-        fflush(stdout);
+    if (!trainer->has_val_loader || config->val_every <= 0 ||
+        trainer->state.step % config->val_every != 0) {
+        return LLM_STATUS_OK;
     }
 
-    if (tc->sample_every > 0 && state->step > 0 && state->step % tc->sample_every == 0) {
-        SampleConfig sample_cfg = opts->sample_cfg;
-        sample_cfg.max_new_tokens = tc->sample_tokens;
-        (void)llm_rand_u32(&state->rng_state);
-        sample_cfg.seed = state->rng_state;
-        printf("[SAMPLE step %d] ", state->step);
-        sampler_generate(model, tok->init_ok ? tok : NULL, NULL, 0, &sample_cfg);
-    }
-    return 0;
+    float val_loss = evaluate_validation_loss(&trainer->model, &trainer->val_loader,
+                                              config->val_batches);
+    if (!llm_loss_is_valid(val_loss)) return LLM_STATUS_ERROR;
+
+    *out_val_loss = val_loss;
+    printf("[VAL]  step %5d | val_loss %.6f\n", trainer->state.step, val_loss);
+    fflush(stdout);
+    return LLM_STATUS_OK;
 }
 
-static int run_train_step(GPT2 *model, DataLoader *train_dl, const TrainConfig *tc,
-                          TrainingState *state, float *out_grad_norm, float *out_lr) {
-    int B          = tc->batch_size;
-    int T          = tc->seq_len;
-    int grad_accum = tc->grad_accum_steps;
-    int next_step  = state->step + 1;
-
-    gpt2_zero_grad(model);
-    float accum_loss = 0.0f;
-    for (int micro = 0; micro < grad_accum; micro++) {
-        dataloader_next_batch(train_dl);
-        if (gpt2_forward(model, train_dl->inputs, train_dl->targets, B, T) != 0 ||
-            gpt2_backward(model) != 0) {
-            return -1;
-        }
-        accum_loss += model->mean_loss;
+static void maybe_generate_sample(TrainerContext *trainer, const CLIOptions *options) {
+    const TrainConfig *config = &options->train_config;
+    if (config->sample_every <= 0 || trainer->state.step <= 0 ||
+        trainer->state.step % config->sample_every != 0) {
+        return;
     }
 
-    if (grad_accum > 1) {
-        optimizer_scale_grads(model, 1.0f / (float)grad_accum);
-    }
+    SampleConfig sample_config   = options->sample_config;
+    sample_config.max_new_tokens = config->sample_tokens;
+    (void)llm_rand_u32(&trainer->state.rng_state);
+    sample_config.seed = trainer->state.rng_state;
 
-    float grad_norm = optimizer_clip_grad_norm(model, tc->max_grad_norm);
-    float lr        = optimizer_get_lr(tc, next_step);
-    optimizer_adamw_step(model, lr, tc->beta1, tc->beta2,
-                         tc->eps, tc->weight_decay, next_step);
-
-    state->step      = next_step;
-    state->last_loss = accum_loss / (float)grad_accum;
-    state->data_pos  = (uint64_t)train_dl->current_pos;
-    *out_grad_norm   = grad_norm;
-    *out_lr          = lr;
-    return 0;
+    const Tokenizer *active_tokenizer =
+        trainer->tokenizer.is_initialized ? &trainer->tokenizer : NULL;
+    printf("[SAMPLE step %d] ", trainer->state.step);
+    sampler_generate(&trainer->model, active_tokenizer, NULL, 0, &sample_config);
 }
 
-static int load_model_for_training(const CLIOptions *opts, GPT2 *model, TrainingState *state) {
-    state->step      = 0;
-    state->last_loss = LLM_LOSS_NONE;
-    state->rng_state = opts->train_cfg.seed;
-    state->data_pos  = 0;
+static LlmStatus run_train_step(TrainerContext *trainer, const TrainConfig *config,
+                                TrainStepMetrics *out_metrics) {
+    int batch_size       = config->batch_size;
+    int seq_len          = config->seq_len;
+    int grad_accum_steps = config->grad_accum_steps;
+    int next_step        = trainer->state.step + 1;
 
-    if (opts->paths.resume_path[0]) {
-        CheckpointFormat fmt = CHECKPOINT_FORMAT_UNKNOWN;
-        if (checkpoint_load_auto(model, state, opts->paths.resume_path, &fmt) != 0) {
-            return -1;
+    gpt2_zero_grad(&trainer->model);
+    float accumulated_loss = 0.0f;
+    for (int micro_step = 0; micro_step < grad_accum_steps; micro_step++) {
+        dataloader_next_batch(&trainer->train_loader);
+        if (gpt2_forward(&trainer->model, trainer->train_loader.inputs,
+                         trainer->train_loader.targets,
+                         batch_size, seq_len) != LLM_STATUS_OK ||
+            gpt2_backward(&trainer->model) != LLM_STATUS_OK) {
+            return LLM_STATUS_ERROR;
         }
-        if (fmt == CHECKPOINT_FORMAT_LLMC_WEIGHTS) {
+        accumulated_loss += trainer->model.mean_loss;
+    }
+
+    if (grad_accum_steps > 1) {
+        optimizer_scale_grads(&trainer->model, 1.0f / (float)grad_accum_steps);
+    }
+
+    float grad_norm     = optimizer_clip_grad_norm(&trainer->model, config->max_grad_norm);
+    float learning_rate = optimizer_schedule_lr(config, next_step);
+    optimizer_adamw_step(&trainer->model, learning_rate, config->beta1, config->beta2,
+                         config->epsilon, config->weight_decay, next_step);
+
+    trainer->state.step           = next_step;
+    trainer->state.last_loss      = accumulated_loss / (float)grad_accum_steps;
+    trainer->state.dataset_cursor = (uint64_t)trainer->train_loader.current_pos;
+    out_metrics->grad_norm        = grad_norm;
+    out_metrics->learning_rate    = learning_rate;
+    return LLM_STATUS_OK;
+}
+
+static LlmStatus load_training_model(const CLIOptions *options,
+                                     GPT2 *model, TrainingState *state) {
+    state->step           = 0;
+    state->last_loss      = LLM_LOSS_NONE;
+    state->rng_state      = options->train_config.seed;
+    state->dataset_cursor = 0;
+
+    if (options->paths.resume_path[0] != '\0') {
+        CheckpointFormat format = CHECKPOINT_FORMAT_UNKNOWN;
+        if (checkpoint_load_auto(model, state, options->paths.resume_path,
+                                 &format) != LLM_STATUS_OK) {
+            return LLM_STATUS_ERROR;
+        }
+        if (format == CHECKPOINT_FORMAT_LLMC_WEIGHTS) {
             printf("[INFO] Loaded weights-only .bin; starting fresh optimizer state.\n");
-            state->rng_state = opts->train_cfg.seed;
+            state->rng_state = options->train_config.seed;
         } else {
             printf("[INIT] Restored step=%d, last_loss=%.6f, dataset_cursor=%llu\n",
-                   state->step, state->last_loss, (unsigned long long)state->data_pos);
+                   state->step, state->last_loss,
+                   (unsigned long long)state->dataset_cursor);
         }
-        return 0;
+        return LLM_STATUS_OK;
     }
 
-    if (opts->paths.model_path[0]) {
-        return checkpoint_load_weights(model, opts->paths.model_path);
+    if (options->paths.model_path[0] != '\0') {
+        return checkpoint_load_weights(model, options->paths.model_path);
+    }
+    if (options->init_from_scratch) {
+        return gpt2_init_random(model, options->model_config, &state->rng_state);
     }
 
-    if (opts->init_scratch) {
-        gpt2_init_random(model, opts->model_cfg, &state->rng_state);
-        return 0;
-    }
-
-    fprintf(stderr, "[ERROR] Specify a model source: --init-scratch, --model, or --resume.\n");
-    return -1;
+    fprintf(stderr,
+            "[ERROR] Specify a model source: --init-scratch, --model, or --resume.\n");
+    return LLM_STATUS_ERROR;
 }
 
-static void save_final_outputs(const CLIOptions *opts, const GPT2 *model,
-                               const TrainingState *state,
-                               int stopped_early, int last_saved_step) {
-    printf("------------------------------------------------------------------------\n");
+static void print_resume_tip(const char *program_name, const CLIOptions *options,
+                             int current_step) {
+    const char        *prog  = (program_name && program_name[0] != '\0')
+                             ? program_name
+                             : "./llm";
+    const PathConfig  *paths = &options->paths;
+    const TrainConfig *train = &options->train_config;
+    int next_steps = (train->max_steps > current_step)
+                   ? train->max_steps
+                   : (current_step + LLM_RESUME_HINT_EXTRA_STEPS);
+
+    printf("[TIP]  Resume: %s train --resume %s --train-data %s --steps %d",
+           prog, paths->checkpoint_path, paths->train_data_path, next_steps);
+    if (options->config_path[0] != '\0') {
+        printf(" --config %s", options->config_path);
+    }
+    if (strcmp(paths->checkpoint_path, LLM_DEFAULT_CHECKPOINT_PATH) != 0) {
+        printf(" --checkpoint %s", paths->checkpoint_path);
+    }
+    if (paths->stop_file_path[0] != '\0' &&
+        strcmp(paths->stop_file_path, LLM_DEFAULT_STOP_FILE_PATH) != 0) {
+        printf(" --stop-file %s", paths->stop_file_path);
+    }
+    if (paths->val_data_path[0] != '\0')  printf(" --val-data %s", paths->val_data_path);
+    if (paths->tokenizer_path[0] != '\0') printf(" --tokenizer %s", paths->tokenizer_path);
+    if (paths->merges_path[0] != '\0')    printf(" --merges %s", paths->merges_path);
+    if (paths->log_file_path[0] != '\0')  printf(" --log-file %s", paths->log_file_path);
+    if (paths->export_path[0] != '\0')    printf(" --export %s", paths->export_path);
+    if (train->batch_size != LLM_DEFAULT_BATCH_SIZE) {
+        printf(" -B %d", train->batch_size);
+    }
+    if (train->seq_len != LLM_DEFAULT_SEQ_LEN) {
+        printf(" -T %d", train->seq_len);
+    }
+    if (train->grad_accum_steps != LLM_DEFAULT_GRAD_ACCUM) {
+        printf(" --grad-accum %d", train->grad_accum_steps);
+    }
+    if (train->shuffle) printf(" --shuffle");
+    printf("\n");
+}
+
+static LlmStatus save_final_outputs(const char *program_name, const CLIOptions *options,
+                                    const GPT2 *model, const TrainingState *state,
+                                    bool stopped_early, int last_saved_step) {
+    printf("%s\n", LLM_CLI_SEPARATOR_LINE);
     if (stopped_early) {
         printf("[STOP] Gracefully stopped at step %d (reason: %s).\n",
                state->step, signal_stop_reason());
@@ -156,209 +236,282 @@ static void save_final_outputs(const CLIOptions *opts, const GPT2 *model,
                state->step, state->last_loss);
     }
 
-    int ckpt_ok = 1;
-    if (state->step != last_saved_step) {
-        ckpt_ok = (checkpoint_save_training(model, state, opts->paths.checkpoint_path) == 0);
-        if (ckpt_ok) {
-            printf("[SAVE] Resumable checkpoint saved -> %s\n", opts->paths.checkpoint_path);
+    LlmStatus overall_status = LLM_STATUS_OK;
+    bool checkpoint_ready    = true;
+    if (state->step != last_saved_step && options->paths.checkpoint_path[0] != '\0') {
+        checkpoint_ready = (checkpoint_save_training(model, state,
+                                                     options->paths.checkpoint_path) ==
+                            LLM_STATUS_OK);
+        if (checkpoint_ready) {
+            printf("[SAVE] Resumable checkpoint saved -> %s\n",
+                   options->paths.checkpoint_path);
         } else {
             fprintf(stderr, "[ERROR] Failed to save checkpoint -> %s\n",
-                    opts->paths.checkpoint_path);
+                    options->paths.checkpoint_path);
+            overall_status = LLM_STATUS_ERROR;
         }
     }
 
-    if (ckpt_ok && stopped_early) {
-        int next_steps = (opts->train_cfg.max_steps > state->step)
-                       ? opts->train_cfg.max_steps
-                       : (state->step + LLM_RESUME_HINT_EXTRA_STEPS);
-        printf("[TIP]  Resume: ./llm train --resume %s --train-data %s --steps %d\n",
-               opts->paths.checkpoint_path, opts->paths.train_data_path, next_steps);
+    if (checkpoint_ready && stopped_early) {
+        print_resume_tip(program_name, options, state->step);
     }
 
-    if (opts->paths.export_path[0] &&
-        checkpoint_save_weights(model, opts->paths.export_path) == 0) {
-        printf("[SAVE] Exported llm.c .bin weights -> %s\n", opts->paths.export_path);
+    if (options->paths.export_path[0] != '\0') {
+        if (checkpoint_save_weights(model, options->paths.export_path) == LLM_STATUS_OK) {
+            printf("[SAVE] Exported llm.c .bin weights -> %s\n",
+                   options->paths.export_path);
+        } else {
+            fprintf(stderr, "[ERROR] Failed to export weights -> %s\n",
+                    options->paths.export_path);
+            overall_status = LLM_STATUS_ERROR;
+        }
     }
+    return overall_status;
 }
 
-static int run_generate_mode(const CLIOptions *opts) {
-    const char *load_path = opts->paths.model_path[0]
-                          ? opts->paths.model_path
-                          : opts->paths.resume_path;
-    if (!load_path[0]) {
-        fprintf(stderr, "[ERROR] generate requires --model <path.bin> or --resume <path.ckpt>.\n");
+static LlmStatus encode_generation_prompt(const CLIOptions *options,
+                                          const Tokenizer *tokenizer,
+                                          int prompt_tokens[LLM_MAX_PROMPT_TOKENS],
+                                          int *out_prompt_len) {
+    *out_prompt_len = 0;
+    if (options->prompt[0] == '\0') return LLM_STATUS_OK;
+    if (!tokenizer->is_initialized) {
+        fprintf(stderr, "[ERROR] --prompt requires --tokenizer <tokenizer.bin>.\n");
+        return LLM_STATUS_ERROR;
+    }
+
+    const char *merges_path = (options->paths.merges_path[0] != '\0')
+                            ? options->paths.merges_path
+                            : NULL;
+    BPEEncoder encoder;
+    if (bpe_init(&encoder, tokenizer, merges_path) == LLM_STATUS_OK) {
+        *out_prompt_len = bpe_encode(&encoder, options->prompt,
+                                     prompt_tokens, LLM_MAX_PROMPT_TOKENS);
+        bpe_free(&encoder);
+        return LLM_STATUS_OK;
+    }
+    if (merges_path != NULL) {
+        fprintf(stderr, "[ERROR] Could not load BPE merges file '%s'.\n", merges_path);
+        return LLM_STATUS_ERROR;
+    }
+
+    *out_prompt_len = tokenizer_encode_greedy(tokenizer, options->prompt,
+                                              prompt_tokens, LLM_MAX_PROMPT_TOKENS);
+    return LLM_STATUS_OK;
+}
+
+static int run_generate_mode(const CLIOptions *options) {
+    const char *load_path = (options->paths.model_path[0] != '\0')
+                          ? options->paths.model_path
+                          : options->paths.resume_path;
+    if (load_path[0] == '\0') {
+        fprintf(stderr,
+                "[ERROR] generate requires --model <path.bin> or --resume <path.ckpt>.\n");
+        return EXIT_FAILURE;
+    }
+    if (options->prompt[0] != '\0' && options->paths.tokenizer_path[0] == '\0') {
+        fprintf(stderr, "[ERROR] --prompt requires --tokenizer <tokenizer.bin>.\n");
         return EXIT_FAILURE;
     }
 
-    GPT2 model;
-    if (checkpoint_load_auto(&model, NULL, load_path, NULL) != 0) {
+    GPT2      model     = {0};
+    Tokenizer tokenizer = {0};
+    if (options->paths.tokenizer_path[0] != '\0' &&
+        tokenizer_init(&tokenizer, options->paths.tokenizer_path) != LLM_STATUS_OK) {
+        return EXIT_FAILURE;
+    }
+    if (checkpoint_load_auto(&model, NULL, load_path, NULL) != LLM_STATUS_OK) {
+        tokenizer_free(&tokenizer);
         return EXIT_FAILURE;
     }
     gpt2_print_summary(&model);
 
-    Tokenizer tok = {0};
-    if (opts->paths.tokenizer_path[0] &&
-        tokenizer_init(&tok, opts->paths.tokenizer_path) != 0) {
-        fprintf(stderr, "[WARN] Proceeding without tokenizer (printing raw token IDs).\n");
-    }
-    signal_handler_install(NULL);
-
     int prompt_tokens[LLM_MAX_PROMPT_TOKENS];
     int prompt_len = 0;
-    if (opts->prompt[0] && tok.init_ok) {
-        const char *merges = opts->paths.merges_path[0] ? opts->paths.merges_path : NULL;
-        BPEEncoder bpe;
-        if (bpe_init(&bpe, &tok, merges) == 0) {
-            prompt_len = bpe_encode(&bpe, opts->prompt, prompt_tokens, LLM_MAX_PROMPT_TOKENS);
-            bpe_free(&bpe);
-        } else {
-            prompt_len = tokenizer_encode_greedy(&tok, opts->prompt,
-                                                 prompt_tokens, LLM_MAX_PROMPT_TOKENS);
-        }
+    if (encode_generation_prompt(options, &tokenizer,
+                                 prompt_tokens, &prompt_len) != LLM_STATUS_OK) {
+        tokenizer_free(&tokenizer);
+        gpt2_free(&model);
+        return EXIT_FAILURE;
     }
 
+    signal_handler_install(NULL);
     printf("\n--- Generated Output ---\n");
-    sampler_generate(&model, tok.init_ok ? &tok : NULL,
-                     prompt_tokens, prompt_len, &opts->sample_cfg);
+    sampler_generate(&model, tokenizer.is_initialized ? &tokenizer : NULL,
+                     prompt_tokens, prompt_len, &options->sample_config);
     printf("--- End Output ---\n");
 
-    tokenizer_free(&tok);
+    tokenizer_free(&tokenizer);
     gpt2_free(&model);
     return EXIT_SUCCESS;
 }
 
-static int run_train_mode(const CLIOptions *opts) {
-    if (!opts->paths.train_data_path[0]) {
+static LlmStatus trainer_init(TrainerContext *trainer, const CLIOptions *options) {
+    const TrainConfig *config = &options->train_config;
+    if (options->paths.train_data_path[0] == '\0') {
         fprintf(stderr, "[ERROR] train requires --train-data <train.bin>.\n");
-        return EXIT_FAILURE;
+        return LLM_STATUS_ERROR;
     }
-    if (validate_train_hparams(&opts->train_cfg) != 0) {
-        return EXIT_FAILURE;
+    if (validate_train_hyperparameters(config) != LLM_STATUS_OK) {
+        return LLM_STATUS_ERROR;
     }
+    if (options->paths.export_path[0] != '\0' &&
+        llm_ensure_parent_dir(options->paths.export_path) != LLM_STATUS_OK) {
+        fprintf(stderr, "[ERROR] Invalid export destination '%s'.\n",
+                options->paths.export_path);
+        return LLM_STATUS_ERROR;
+    }
+    if (load_training_model(options, &trainer->model, &trainer->state) != LLM_STATUS_OK) {
+        return LLM_STATUS_ERROR;
+    }
+    gpt2_print_summary(&trainer->model);
 
-    const TrainConfig *tc         = &opts->train_cfg;
-    GPT2               model      = {0};
-    TrainingState      state      = {0};
-    DataLoader         train_dl   = {0};
-    DataLoader         val_dl     = {0};
-    Tokenizer          tok        = {0};
-    TrainLogger        logger     = {0};
-    int                has_val    = 0;
-    int                stopped    = 0;
-    int                last_saved = -1;
-    int                exit_code  = EXIT_FAILURE;
-
-    if (load_model_for_training(opts, &model, &state) != 0) goto cleanup;
-    gpt2_print_summary(&model);
-
-    if (tc->seq_len > model.config.max_seq_len) {
+    if (config->seq_len > trainer->model.config.max_seq_len) {
         fprintf(stderr, "[ERROR] seq_len (%d) exceeds model max_seq_len (%d).\n",
-                tc->seq_len, model.config.max_seq_len);
-        goto cleanup;
+                config->seq_len, trainer->model.config.max_seq_len);
+        return LLM_STATUS_ERROR;
     }
-
-    if (dataloader_init(&train_dl, opts->paths.train_data_path,
-                        tc->batch_size, tc->seq_len) != 0) {
-        goto cleanup;
+    if (dataloader_init(&trainer->train_loader, options->paths.train_data_path,
+                        config->batch_size, config->seq_len) != LLM_STATUS_OK) {
+        return LLM_STATUS_ERROR;
     }
-    if (tc->shuffle) dataloader_set_shuffle(&train_dl, 1, tc->seed);
-    if (state.data_pos > 0) dataloader_seek(&train_dl, (size_t)state.data_pos);
+    if (config->shuffle) {
+        dataloader_set_shuffle(&trainer->train_loader, true, config->seed);
+    }
+    if (trainer->state.dataset_cursor > 0) {
+        dataloader_seek(&trainer->train_loader, (size_t)trainer->state.dataset_cursor);
+    }
 
     printf("Training Data : %s (%zu shard%s, %zu tokens, %zu batches/epoch%s)\n",
-           train_dl.filepath,
-           train_dl.num_shards, train_dl.num_shards == 1 ? "" : "s",
-           train_dl.num_tokens, train_dl.num_batches,
-           train_dl.shuffle ? ", shuffled" : "");
+           trainer->train_loader.filepath, trainer->train_loader.num_shards,
+           trainer->train_loader.num_shards == 1 ? "" : "s",
+           trainer->train_loader.num_tokens, trainer->train_loader.num_batches,
+           trainer->train_loader.shuffle ? ", shuffled" : "");
 
-    if (opts->paths.val_data_path[0] &&
-        dataloader_init(&val_dl, opts->paths.val_data_path,
-                        tc->batch_size, tc->seq_len) == 0) {
-        has_val = 1;
+    if (options->paths.val_data_path[0] != '\0') {
+        if (dataloader_init(&trainer->val_loader, options->paths.val_data_path,
+                            config->batch_size, config->seq_len) != LLM_STATUS_OK) {
+            return LLM_STATUS_ERROR;
+        }
+        trainer->has_val_loader = true;
     }
-    if (opts->paths.tokenizer_path[0]) tokenizer_init(&tok, opts->paths.tokenizer_path);
-    if (logger_init(&logger, opts->paths.log_file_path, state.step > 0) != 0) goto cleanup;
+    if (options->paths.tokenizer_path[0] != '\0' &&
+        tokenizer_init(&trainer->tokenizer, options->paths.tokenizer_path) !=
+            LLM_STATUS_OK) {
+        return LLM_STATUS_ERROR;
+    }
+    return logger_init(&trainer->logger, options->paths.log_file_path,
+                       trainer->state.step > 0);
+}
 
-    signal_handler_install(opts->paths.stop_file_path);
-    printf("Checkpoint    : %s (save every %d steps; Ctrl+C%s%s to stop)\n"
-           "------------------------------------------------------------------------\n",
-           opts->paths.checkpoint_path, tc->save_every,
-           opts->paths.stop_file_path[0] ? " or touch " : "",
-           opts->paths.stop_file_path);
+static LlmStatus trainer_run_loop(TrainerContext *trainer, const CLIOptions *options,
+                                  bool *out_stopped_early, int *out_last_saved_step) {
+    const TrainConfig *config = &options->train_config;
+    *out_stopped_early   = false;
+    *out_last_saved_step = NO_SAVED_STEP;
 
-    double tokens_per_step = (double)((size_t)tc->batch_size * (size_t)tc->seq_len
-                                      * (size_t)tc->grad_accum_steps);
-    exit_code = EXIT_SUCCESS;
-    while (tc->max_steps == 0 || state.step < tc->max_steps) {
+    signal_handler_install(options->paths.stop_file_path);
+    printf("Checkpoint    : %s (save every %d steps; Ctrl+C%s%s to stop)\n%s\n",
+           options->paths.checkpoint_path, config->save_every,
+           options->paths.stop_file_path[0] != '\0' ? " or touch " : "",
+           options->paths.stop_file_path, LLM_CLI_SEPARATOR_LINE);
+
+    double tokens_per_step = (double)((size_t)config->batch_size *
+                                      (size_t)config->seq_len *
+                                      (size_t)config->grad_accum_steps);
+
+    while (config->max_steps == 0 || trainer->state.step < config->max_steps) {
         if (signal_stop_requested()) {
-            stopped = 1;
+            *out_stopped_early = true;
             break;
         }
 
-        double step_start    = llm_time_sec();
-        float  step_val_loss = LLM_LOSS_NONE;
-        float  grad_norm     = 0.0f;
-        float  lr            = 0.0f;
+        double step_start_sec = llm_time_sec();
+        TrainStepMetrics metrics = {0};
+        if (run_train_step(trainer, config, &metrics) != LLM_STATUS_OK) {
+            return LLM_STATUS_ERROR;
+        }
+        double elapsed_sec    = llm_time_sec() - step_start_sec;
+        double tokens_per_sec = (elapsed_sec > 0.0) ? (tokens_per_step / elapsed_sec) : 0.0;
+        double step_ms        = elapsed_sec * LLM_MS_PER_SEC;
 
-        if (maybe_eval_and_sample(&model, &val_dl, has_val, &tok, opts,
-                                  &state, &step_val_loss) != 0 ||
-            run_train_step(&model, &train_dl, tc, &state, &grad_norm, &lr) != 0) {
-            exit_code = EXIT_FAILURE;
-            break;
+        float val_loss = LLM_LOSS_NONE;
+        if (maybe_run_validation(trainer, config, &val_loss) != LLM_STATUS_OK) {
+            return LLM_STATUS_ERROR;
         }
 
-        double elapsed_sec = llm_time_sec() - step_start;
-        double tok_per_sec = (elapsed_sec > 0.0) ? (tokens_per_step / elapsed_sec) : 0.0;
-        double step_ms     = elapsed_sec * LLM_MS_PER_SEC;
-
-        logger_log_step(&logger, state.step, state.last_loss, step_val_loss,
-                        lr, grad_norm, step_ms, tok_per_sec);
+        logger_log_step(&trainer->logger, trainer->state.step, trainer->state.last_loss,
+                        val_loss, metrics.learning_rate, metrics.grad_norm,
+                        step_ms, tokens_per_sec);
         printf("step %5d | loss %.6f | lr %.2e | grad_norm %.3f | %.1f ms (%.0f tok/s)\n",
-               state.step, state.last_loss, lr, grad_norm, step_ms, tok_per_sec);
+               trainer->state.step, trainer->state.last_loss, metrics.learning_rate,
+               metrics.grad_norm, step_ms, tokens_per_sec);
         fflush(stdout);
 
-        if (tc->save_every > 0 && state.step % tc->save_every == 0 &&
-            checkpoint_save_training(&model, &state, opts->paths.checkpoint_path) == 0) {
-            last_saved = state.step;
+        maybe_generate_sample(trainer, options);
+
+        if (config->save_every > 0 && trainer->state.step % config->save_every == 0) {
+            if (checkpoint_save_training(&trainer->model, &trainer->state,
+                                         options->paths.checkpoint_path) != LLM_STATUS_OK) {
+                fprintf(stderr, "[ERROR] Failed to auto-save checkpoint -> %s\n",
+                        options->paths.checkpoint_path);
+                return LLM_STATUS_ERROR;
+            }
+            *out_last_saved_step = trainer->state.step;
             printf("[SAVE] Auto-saved checkpoint at step %d -> %s\n",
-                   state.step, opts->paths.checkpoint_path);
+                   trainer->state.step, options->paths.checkpoint_path);
             fflush(stdout);
         }
 
         if (signal_stop_requested()) {
-            stopped = 1;
+            *out_stopped_early = true;
             break;
         }
     }
+    return LLM_STATUS_OK;
+}
 
-    if (exit_code == EXIT_SUCCESS) {
-        save_final_outputs(opts, &model, &state, stopped, last_saved);
+static void trainer_destroy(TrainerContext *trainer) {
+    logger_close(&trainer->logger);
+    tokenizer_free(&trainer->tokenizer);
+    if (trainer->has_val_loader) dataloader_free(&trainer->val_loader);
+    dataloader_free(&trainer->train_loader);
+    gpt2_free(&trainer->model);
+}
+
+static int run_train_mode(const char *program_name, const CLIOptions *options) {
+    TrainerContext trainer      = {0};
+    bool           stopped      = false;
+    int            last_saved   = NO_SAVED_STEP;
+    int            exit_code    = EXIT_FAILURE;
+
+    if (trainer_init(&trainer, options) == LLM_STATUS_OK &&
+        trainer_run_loop(&trainer, options, &stopped, &last_saved) == LLM_STATUS_OK &&
+        save_final_outputs(program_name, options, &trainer.model, &trainer.state,
+                           stopped, last_saved) == LLM_STATUS_OK) {
+        exit_code = EXIT_SUCCESS;
     }
-    signal_cleanup_stop_file();
 
-cleanup:
-    logger_close(&logger);
-    tokenizer_free(&tok);
-    if (has_val) dataloader_free(&val_dl);
-    dataloader_free(&train_dl);
-    gpt2_free(&model);
+    signal_cleanup_stop_file();
+    trainer_destroy(&trainer);
     return exit_code;
 }
 
 int llm_run(int argc, const char *const *argv) {
-    CLIOptions opts;
-    int rc = cli_parse(argc, argv, &opts);
-    if (rc != 0) {
-        return (rc > 0) ? EXIT_SUCCESS : EXIT_FAILURE;
-    }
+    CLIOptions options;
+    LlmCliParseStatus parse_status = cli_parse(argc, argv, &options);
+    if (parse_status == LLM_CLI_PARSE_HELP) return EXIT_SUCCESS;
+    if (parse_status != LLM_CLI_PARSE_OK)   return EXIT_FAILURE;
 
-    switch (opts.mode) {
-        case MODE_INSPECT:
-            return (checkpoint_inspect(opts.paths.model_path) == 0)
-                 ? EXIT_SUCCESS : EXIT_FAILURE;
-        case MODE_GENERATE:
-            return run_generate_mode(&opts);
-        case MODE_TRAIN:
-            return run_train_mode(&opts);
+    switch (options.mode) {
+        case LLM_MODE_INSPECT:
+            return (checkpoint_inspect(options.paths.model_path) == LLM_STATUS_OK)
+                 ? EXIT_SUCCESS
+                 : EXIT_FAILURE;
+        case LLM_MODE_GENERATE:
+            return run_generate_mode(&options);
+        case LLM_MODE_TRAIN:
+            return run_train_mode(argv[0], &options);
     }
     return EXIT_FAILURE;
 }

@@ -5,179 +5,272 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 /*
  * Autoregressive KV-Cached Text Sampler
  *
- * Supports greedy decoding (temperature == 0) and temperature-scaled softmax
- * with optional Top-K and Top-P (nucleus) truncation. When 0 < top_k <= 64,
- * extracts Top-K in O(V * K) without sorting the full vocabulary while still
- * computing the exact full-vocab softmax denominator when Top-P is active.
+ * Supports greedy decoding (temperature <= 0 or overflowing 1/temperature) and
+ * numerically stable temperature-scaled softmax with optional Top-K and Top-P
+ * (nucleus) truncation. Subtracts the unscaled maximum logit prior to dividing
+ * by temperature so tiny positive temperatures never overflow to (+Inf) - (+Inf) = NaN.
+ * When 0 < top_k <= LLM_SAMPLER_FAST_TOPK_LIMIT, extracts finite Top-K candidates in
+ * O(V * K) without sorting the full vocabulary while computing the exact full-vocabulary
+ * softmax denominator when Top-P is active.
  */
 
 typedef struct {
-    int   id;
-    float prob;
-} ProbIndex;
+    int   token_id;
+    float value;
+} TokenCandidate;
 
-static int cmp_prob_desc(const void *a, const void *b) {
-    const ProbIndex *pa = (const ProbIndex *)a;
-    const ProbIndex *pb = (const ProbIndex *)b;
-    if (pa->prob != pb->prob) {
-        return (pa->prob > pb->prob) ? -1 : 1;
-    }
-    return pa->id - pb->id;
+static int compare_candidates_descending(const void *left_ptr, const void *right_ptr) {
+    const TokenCandidate *left  = (const TokenCandidate *)left_ptr;
+    const TokenCandidate *right = (const TokenCandidate *)right_ptr;
+    if (left->value > right->value) return -1;
+    if (left->value < right->value) return 1;
+    return (left->token_id > right->token_id) - (left->token_id < right->token_id);
 }
 
-static int argmax_token(const float *logits, int vocab_size) {
-    int best_id = 0;
-    for (int i = 1; i < vocab_size; i++) {
-        if (logits[i] > logits[best_id]) {
-            best_id = i;
+static int sample_argmax(const float *logits, int vocab_size) {
+    int   best_token   = LLM_FALLBACK_EOT_TOKEN;
+    float best_logit   = -FLT_MAX;
+    bool  found_finite = false;
+
+    for (int token_id = 0; token_id < vocab_size; token_id++) {
+        float score = logits[token_id];
+        if (!isfinite(score)) continue;
+        if (!found_finite || score > best_logit) {
+            best_logit   = score;
+            best_token   = token_id;
+            found_finite = true;
         }
     }
-    return best_id;
+    return best_token;
 }
 
-static void normalize_probs(ProbIndex *items, int count) {
-    float sum = 0.0f;
-    for (int i = 0; i < count; i++) {
-        sum += items[i].prob;
+static bool normalize_candidates(TokenCandidate *candidates, int count) {
+    if (count <= 0) return false;
+
+    float prob_sum = 0.0f;
+    for (int slot = 0; slot < count; slot++) {
+        prob_sum += candidates[slot].value;
     }
-    float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
-    for (int i = 0; i < count; i++) {
-        items[i].prob *= inv_sum;
+    if (prob_sum <= 0.0f || !isfinite(prob_sum)) return false;
+
+    float inv_sum = 1.0f / prob_sum;
+    if (!isfinite(inv_sum)) return false;
+
+    for (int slot = 0; slot < count; slot++) {
+        candidates[slot].value *= inv_sum;
     }
+    return true;
 }
 
-static int apply_top_p(const ProbIndex *items, int count, float top_p) {
-    float cumulative = 0.0f;
-    for (int i = 0; i < count; i++) {
-        cumulative += items[i].prob;
-        if (cumulative >= top_p) {
-            return i + 1;
+static int apply_top_p_cutoff(const TokenCandidate *candidates, int count, float top_p) {
+    float cumulative_prob = 0.0f;
+    for (int slot = 0; slot < count; slot++) {
+        cumulative_prob += candidates[slot].value;
+        if (cumulative_prob >= top_p) {
+            return slot + 1;
         }
     }
     return count;
 }
 
-static int select_top_k(const float *logits, int vocab_size, int k, ProbIndex *out) {
+static int select_top_k(const float *logits, int vocab_size,
+                        int top_k, TokenCandidate *candidates) {
     int count = 0;
-    for (int i = 0; i < vocab_size; i++) {
-        float score = logits[i];
-        if (count < k || score > out[k - 1].prob) {
-            int pos = (count < k) ? count++ : (k - 1);
-            while (pos > 0 && score > out[pos - 1].prob) {
-                out[pos] = out[pos - 1];
-                pos--;
+    for (int token_id = 0; token_id < vocab_size; token_id++) {
+        float score = logits[token_id];
+        if (!isfinite(score)) continue;
+
+        if (count < top_k || score > candidates[top_k - 1].value) {
+            int slot = (count < top_k) ? count++ : (top_k - 1);
+            while (slot > 0 && score > candidates[slot - 1].value) {
+                candidates[slot] = candidates[slot - 1];
+                slot--;
             }
-            out[pos].id   = i;
-            out[pos].prob = score;
+            candidates[slot].token_id = token_id;
+            candidates[slot].value    = score;
         }
     }
     return count;
 }
 
-static int use_fast_topk(const SampleConfig *cfg, int vocab_size) {
-    return cfg->top_k > 0
-        && cfg->top_k <= LLM_SAMPLER_FAST_TOPK_LIMIT
-        && cfg->top_k < vocab_size;
+static bool requires_softmax_sampling(const SampleConfig *config) {
+    if (config->temperature <= 0.0f) return false;
+    return isfinite(1.0f / config->temperature);
 }
 
-/* Fast O(V * K) path when top_k is small: no full-vocabulary sort needed. */
-static int prepare_fast_topk(const float *logits, int vocab_size,
-                             const SampleConfig *cfg, ProbIndex *items) {
-    float inv_temp = 1.0f / cfg->temperature;
-    int   use_top_p = (cfg->top_p > 0.0f && cfg->top_p < 1.0f);
-
-    int   count     = select_top_k(logits, vocab_size, cfg->top_k, items);
-    float max_logit = items[0].prob * inv_temp;
-    float inv_full  = 1.0f;
-
-    if (use_top_p) {
-        float full_sum = 0.0f;
-        for (int i = 0; i < vocab_size; i++) {
-            full_sum += expf(logits[i] * inv_temp - max_logit);
-        }
-        if (full_sum > 0.0f) {
-            inv_full = 1.0f / full_sum;
-        }
-    }
-
-    for (int i = 0; i < count; i++) {
-        items[i].prob = expf(items[i].prob * inv_temp - max_logit) * inv_full;
-    }
-    if (use_top_p) {
-        count = apply_top_p(items, count, cfg->top_p);
-    }
-    normalize_probs(items, count);
-    return count;
+static bool should_use_fast_topk(const SampleConfig *config, int vocab_size) {
+    return config->top_k > 0 &&
+           config->top_k <= LLM_SAMPLER_FAST_TOPK_LIMIT &&
+           config->top_k < vocab_size;
 }
 
-/* General path: full-vocab softmax, followed by optional Top-K and Top-P sorting. */
-static int prepare_full_vocab(const float *logits, int vocab_size,
-                              const SampleConfig *cfg, ProbIndex *items) {
-    float inv_temp  = 1.0f / cfg->temperature;
-    int   use_top_k = (cfg->top_k > 0 && cfg->top_k < vocab_size);
-    int   use_top_p = (cfg->top_p > 0.0f && cfg->top_p < 1.0f);
+static size_t sampler_scratch_capacity(const SampleConfig *config, int vocab_size) {
+    int capacity = should_use_fast_topk(config, vocab_size) ? config->top_k : vocab_size;
+    return (size_t)capacity;
+}
 
-    float max_logit = -FLT_MAX;
-    for (int i = 0; i < vocab_size; i++) {
-        float scaled = logits[i] * inv_temp;
-        if (scaled > max_logit) {
-            max_logit = scaled;
+/* Fast O(V * K) path when top_k is small: avoids sorting the full vocabulary. */
+static int prepare_fast_topk(const float *logits, int vocab_size, float inv_temperature,
+                             const SampleConfig *config, TokenCandidate *candidates) {
+    int count = select_top_k(logits, vocab_size, config->top_k, candidates);
+    if (count <= 0) return 0;
+
+    float raw_max_logit = candidates[0].value;
+    bool  use_top_p     = (config->top_p > 0.0f && config->top_p < 1.0f);
+    float inv_full_sum  = 1.0f;
+
+    if (use_top_p) {
+        float full_vocab_sum = 0.0f;
+        for (int token_id = 0; token_id < vocab_size; token_id++) {
+            float score = logits[token_id];
+            if (isfinite(score)) {
+                full_vocab_sum += expf((score - raw_max_logit) * inv_temperature);
+            }
+        }
+        if (full_vocab_sum <= 0.0f || !isfinite(full_vocab_sum)) return 0;
+        inv_full_sum = 1.0f / full_vocab_sum;
+        if (!isfinite(inv_full_sum)) return 0;
+    }
+
+    for (int slot = 0; slot < count; slot++) {
+        float shifted = (candidates[slot].value - raw_max_logit) * inv_temperature;
+        candidates[slot].value = expf(shifted) * inv_full_sum;
+    }
+    if (use_top_p) {
+        count = apply_top_p_cutoff(candidates, count, config->top_p);
+    }
+    return normalize_candidates(candidates, count) ? count : 0;
+}
+
+/* General path: full-vocabulary softmax followed by optional Top-K and Top-P sorting. */
+static int prepare_full_vocab(const float *logits, int vocab_size, float inv_temperature,
+                              const SampleConfig *config, TokenCandidate *candidates) {
+    float raw_max_logit = -FLT_MAX;
+    bool  found_finite  = false;
+    for (int token_id = 0; token_id < vocab_size; token_id++) {
+        float score = logits[token_id];
+        if (!isfinite(score)) continue;
+        if (!found_finite || score > raw_max_logit) {
+            raw_max_logit = score;
+            found_finite  = true;
         }
     }
+    if (!found_finite) return 0;
 
-    for (int i = 0; i < vocab_size; i++) {
-        items[i].id   = i;
-        items[i].prob = expf(logits[i] * inv_temp - max_logit);
+    for (int token_id = 0; token_id < vocab_size; token_id++) {
+        float score = logits[token_id];
+        candidates[token_id].token_id = token_id;
+        candidates[token_id].value    = isfinite(score)
+                                      ? expf((score - raw_max_logit) * inv_temperature)
+                                      : 0.0f;
     }
-    normalize_probs(items, vocab_size);
+    if (!normalize_candidates(candidates, vocab_size)) return 0;
 
-    int count = vocab_size;
+    bool use_top_k = (config->top_k > 0 && config->top_k < vocab_size);
+    bool use_top_p = (config->top_p > 0.0f && config->top_p < 1.0f);
+    int  count     = vocab_size;
+
     if (use_top_k || use_top_p) {
-        qsort(items, (size_t)vocab_size, sizeof(ProbIndex), cmp_prob_desc);
-        if (use_top_k && cfg->top_k < count) {
-            count = cfg->top_k;
+        qsort(candidates, (size_t)vocab_size, sizeof(TokenCandidate),
+              compare_candidates_descending);
+        if (use_top_k && config->top_k < count) {
+            count = config->top_k;
         }
         if (use_top_p) {
-            count = apply_top_p(items, count, cfg->top_p);
+            count = apply_top_p_cutoff(candidates, count, config->top_p);
         }
-        normalize_probs(items, count);
+        if (!normalize_candidates(candidates, count)) return 0;
     }
     return count;
 }
 
-static int sample_from_cdf(const ProbIndex *items, int count, uint64_t *rng_state) {
-    float coin = llm_rand_f32(rng_state);
-    float cdf  = 0.0f;
-    for (int i = 0; i < count; i++) {
-        cdf += items[i].prob;
-        if (coin < cdf) {
-            return items[i].id;
+static int sample_from_cdf(const TokenCandidate *candidates, int count,
+                           uint64_t *rng_state) {
+    float random_draw    = llm_rand_f32(rng_state);
+    float cumulative_cdf = 0.0f;
+
+    for (int slot = 0; slot < count; slot++) {
+        cumulative_cdf += candidates[slot].value;
+        if (random_draw < cumulative_cdf) {
+            return candidates[slot].token_id;
         }
     }
-    return items[count - 1].id;
+    return candidates[count - 1].token_id;
 }
 
 static int sample_with_scratch(const float *logits, int vocab_size,
-                               const SampleConfig *cfg, uint64_t *rng_state,
-                               ProbIndex *scratch) {
-    if (cfg->temperature <= 0.0f) {
-        return argmax_token(logits, vocab_size);
+                               const SampleConfig *config, uint64_t *rng_state,
+                               TokenCandidate *scratch) {
+    if (!requires_softmax_sampling(config)) {
+        return sample_argmax(logits, vocab_size);
     }
 
-    int count = use_fast_topk(cfg, vocab_size)
-              ? prepare_fast_topk(logits, vocab_size, cfg, scratch)
-              : prepare_full_vocab(logits, vocab_size, cfg, scratch);
-    return sample_from_cdf(scratch, count, rng_state);
+    float inv_temperature = 1.0f / config->temperature;
+    int   candidate_count = should_use_fast_topk(config, vocab_size)
+                          ? prepare_fast_topk(logits, vocab_size, inv_temperature,
+                                              config, scratch)
+                          : prepare_full_vocab(logits, vocab_size, inv_temperature,
+                                               config, scratch);
+    if (candidate_count <= 0) {
+        return sample_argmax(logits, vocab_size);
+    }
+    return sample_from_cdf(scratch, candidate_count, rng_state);
 }
 
-static void print_token(const Tokenizer *tok, int token_id) {
-    if (tok && tok->init_ok) {
-        tokenizer_safe_print(tokenizer_decode(tok, (uint32_t)token_id));
+static void emit_decoded_token(const Tokenizer *tokenizer, int token_id,
+                               SamplerTokenCallback on_token, void *user_data) {
+    const char *piece = NULL;
+    if (tokenizer && tokenizer->is_initialized && token_id >= 0) {
+        piece = tokenizer_decode(tokenizer, (uint32_t)token_id);
+    }
+    on_token(piece, token_id, user_data);
+}
+
+static const float *prefill_context_window(
+    const GPT2 *model, KVCache *cache, const Tokenizer *tokenizer,
+    const int *prompt_tokens, int prompt_len, int fallback_seed_token,
+    SamplerTokenCallback on_token, void *user_data, int *out_cache_pos) {
+    int max_seq_len = model->config.max_seq_len;
+    int vocab_size  = model->config.vocab_size;
+    int cache_pos   = 0;
+
+    if (prompt_tokens && prompt_len > 0) {
+        for (int prompt_idx = 0; prompt_idx < prompt_len; prompt_idx++) {
+            int token_id = prompt_tokens[prompt_idx];
+            if (token_id < 0 || token_id >= vocab_size) return NULL;
+        }
+
+        int start_idx       = (prompt_len > max_seq_len) ? (prompt_len - max_seq_len) : 0;
+        const float *logits = NULL;
+        for (int prompt_idx = start_idx; prompt_idx < prompt_len; prompt_idx++) {
+            int token_id = prompt_tokens[prompt_idx];
+            logits = gpt2_forward_step(model, cache, token_id, cache_pos);
+            if (!logits) return NULL;
+            cache_pos++;
+            emit_decoded_token(tokenizer, token_id, on_token, user_data);
+        }
+        *out_cache_pos = cache_pos;
+        return logits;
+    }
+
+    const float *logits = gpt2_forward_step(model, cache, fallback_seed_token, cache_pos);
+    if (!logits) return NULL;
+    *out_cache_pos = cache_pos + 1;
+    return logits;
+}
+
+static void stdout_token_callback(const char *piece, int token_id, void *user_data) {
+    (void)user_data;
+    if (piece != NULL) {
+        tokenizer_safe_print(piece);
+        fflush(stdout);
     } else {
         printf("%d ", token_id);
         fflush(stdout);
@@ -185,80 +278,94 @@ static void print_token(const Tokenizer *tok, int token_id) {
 }
 
 int sampler_sample_token(const float *logits, int vocab_size,
-                         const SampleConfig *cfg, uint64_t *rng_state) {
-    if (!logits || vocab_size <= 0 || !cfg || !rng_state) return -1;
-
-    if (cfg->temperature <= 0.0f) {
-        return argmax_token(logits, vocab_size);
+                         const SampleConfig *config, uint64_t *rng_state) {
+    if (!logits || vocab_size <= 0 || !config || !rng_state) {
+        return LLM_TOKEN_ID_NONE;
+    }
+    if (!requires_softmax_sampling(config)) {
+        return sample_argmax(logits, vocab_size);
     }
 
-    int scratch_len = use_fast_topk(cfg, vocab_size) ? cfg->top_k : vocab_size;
-    ProbIndex *scratch = (ProbIndex *)MALLOC_CHECK((size_t)scratch_len * sizeof(ProbIndex));
-    int chosen = sample_with_scratch(logits, vocab_size, cfg, rng_state, scratch);
+    size_t scratch_bytes    = sampler_scratch_capacity(config, vocab_size) *
+                              sizeof(TokenCandidate);
+    TokenCandidate *scratch = (TokenCandidate *)MALLOC_CHECK(scratch_bytes);
+    int chosen_token        = sample_with_scratch(logits, vocab_size, config,
+                                                  rng_state, scratch);
     free(scratch);
-    return chosen;
+    return chosen_token;
 }
 
-void sampler_generate(GPT2 *model, const Tokenizer *tok,
-                      const int *prompt_tokens, int prompt_len,
-                      const SampleConfig *cfg) {
-    if (!model || !cfg) return;
-
-    int maxT = model->config.max_seq_len;
-    int V    = model->config.vocab_size;
-    int pos  = 0;
-
-    KVCache cache;
-    if (kv_cache_init(&cache, model->config) != 0) return;
-
-    ProbIndex *scratch = NULL;
-    if (cfg->temperature > 0.0f) {
-        int scratch_len = use_fast_topk(cfg, V) ? cfg->top_k : V;
-        scratch = (ProbIndex *)MALLOC_CHECK((size_t)scratch_len * sizeof(ProbIndex));
+void sampler_generate_with_callback(GPT2 *model, const Tokenizer *tokenizer,
+                                    const int *prompt_tokens, int prompt_len,
+                                    const SampleConfig *config,
+                                    SamplerTokenCallback on_token, void *user_data) {
+    if (!model || !model->params_memory || !gpt2_config_is_valid(&model->config) ||
+        !config || config->max_new_tokens < 0 || !on_token ||
+        prompt_len < 0 || (prompt_len > 0 && !prompt_tokens)) {
+        return;
     }
 
-    /* Prefill prompt tokens (or a single EOT seed token when no prompt is given). */
-    const float *logits = NULL;
-    if (prompt_tokens && prompt_len > 0) {
-        int start = (prompt_len > maxT) ? (prompt_len - maxT) : 0;
-        for (int i = start; i < prompt_len; i++) {
-            print_token(tok, prompt_tokens[i]);
-            logits = gpt2_forward_step(model, &cache, prompt_tokens[i], pos);
-            pos++;
-            if (!logits) break;
-        }
-    } else {
-        int seed_tok = 0;
-        if (tok && tok->init_ok && tok->eot_token >= 0 && tok->eot_token < V) {
-            seed_tok = tok->eot_token;
-        }
-        logits = gpt2_forward_step(model, &cache, seed_tok, pos);
-        pos++;
+    int  max_seq_len   = model->config.max_seq_len;
+    int  vocab_size    = model->config.vocab_size;
+    bool has_tokenizer = (tokenizer != NULL && tokenizer->is_initialized);
+    int  stop_eot_id   = (has_tokenizer && tokenizer->eot_token >= 0 &&
+                          tokenizer->eot_token < vocab_size)
+                       ? tokenizer->eot_token
+                       : LLM_TOKEN_ID_NONE;
+    int  seed_token    = (stop_eot_id != LLM_TOKEN_ID_NONE)
+                       ? stop_eot_id
+                       : LLM_FALLBACK_EOT_TOKEN;
+
+    KVCache cache = {0};
+    if (kv_cache_init(&cache, model->config) != LLM_STATUS_OK) return;
+
+    TokenCandidate *scratch = NULL;
+    if (requires_softmax_sampling(config)) {
+        size_t scratch_bytes = sampler_scratch_capacity(config, vocab_size) *
+                               sizeof(TokenCandidate);
+        scratch = (TokenCandidate *)MALLOC_CHECK(scratch_bytes);
     }
 
-    /* Autoregressive decode loop with sliding KV window when context reaches maxT. */
-    uint64_t rng_state = cfg->seed;
-    for (int step = 0; step < cfg->max_new_tokens && logits; step++) {
-        if (signal_stop_requested()) {
-            printf("\n[Stopped generation gracefully]\n");
+    int cache_pos = 0;
+    const float *logits = prefill_context_window(
+        model, &cache, tokenizer, prompt_tokens, prompt_len,
+        seed_token, on_token, user_data, &cache_pos);
+
+    uint64_t rng_state = config->seed;
+    for (int step = 0; step < config->max_new_tokens && logits; step++) {
+        if (signal_stop_requested()) break;
+
+        int next_token = sample_with_scratch(logits, vocab_size, config,
+                                             &rng_state, scratch);
+        if (stop_eot_id != LLM_TOKEN_ID_NONE && next_token == stop_eot_id) {
             break;
         }
+        emit_decoded_token(tokenizer, next_token, on_token, user_data);
 
-        int next_token = sample_with_scratch(logits, V, cfg, &rng_state, scratch);
-        if (tok && tok->init_ok && next_token == tok->eot_token) {
-            break;
-        }
-
-        print_token(tok, next_token);
-        if (pos >= maxT) {
+        if (step + 1 >= config->max_new_tokens) break;
+        if (cache_pos >= max_seq_len) {
             kv_cache_shift_left(&cache);
-            pos = maxT - 1;
+            cache_pos = max_seq_len - 1;
         }
-        logits = gpt2_forward_step(model, &cache, next_token, pos);
-        pos++;
+        logits = gpt2_forward_step(model, &cache, next_token, cache_pos);
+        cache_pos++;
     }
 
-    printf("\n");
     free(scratch);
     kv_cache_free(&cache);
+}
+
+void sampler_generate(GPT2 *model, const Tokenizer *tokenizer,
+                      const int *prompt_tokens, int prompt_len,
+                      const SampleConfig *config) {
+    if (!model || !config) return;
+
+    sampler_generate_with_callback(model, tokenizer, prompt_tokens, prompt_len,
+                                   config, stdout_token_callback, NULL);
+    if (signal_stop_requested()) {
+        printf("\n[Stopped generation gracefully]\n");
+    } else {
+        printf("\n");
+    }
+    fflush(stdout);
 }

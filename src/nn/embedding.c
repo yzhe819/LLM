@@ -3,39 +3,57 @@
 /*
  * Layer 1: Token + Position Embedding
  *
- * Forward : out[b, t, :] = wte[inp[b, t], :] + wpe[t, :]
- * Backward: accumulates (+=) dout into dwte[inp[b, t], :] and dwpe[t, :]
- * Shapes  : inp (B, T), wte (Vp, C), wpe (maxT, C), out (B, T, C)
+ * Forward : output[b, t, :] = token_embedding[token_ids[b, t], :] + position_embedding[t, :]
+ * Backward: accumulates (+=) grad_output into grad_token_embedding and grad_position_embedding
+ * Shapes  : token_ids (batch_size, seq_len), token_embedding (padded_vocab_size, channels),
+ *           position_embedding (max_seq_len, channels), output (batch_size, seq_len, channels)
  */
 
-void encoder_forward(float *out, const int *inp, const float *wte, const float *wpe,
-                     int B, int T, int C) {
-    for (int b = 0; b < B; b++) {
-        for (int t = 0; t < T; t++) {
-            float       *out_bt = out + ((size_t)b * T + t) * C;
-            int token           = inp[(size_t)b * T + t];
-            const float *wte_ix = wte + (size_t)token * C;
-            const float *wpe_t  = wpe + (size_t)t * C;
+void embedding_forward(float *output, const int *token_ids,
+                       const float *token_embedding, const float *position_embedding,
+                       int batch_size, int seq_len, int channels) {
+    if (!output || !token_ids || !token_embedding || !position_embedding) return;
+    if (batch_size <= 0 || seq_len <= 0 || channels <= 0) return;
 
-            for (int c = 0; c < C; c++) {
-                out_bt[c] = wte_ix[c] + wpe_t[c];
+    size_t channel_stride = (size_t)channels;
+    for (int batch_idx = 0; batch_idx < batch_size; batch_idx++) {
+        for (int seq_pos = 0; seq_pos < seq_len; seq_pos++) {
+            size_t token_offset = (size_t)batch_idx * (size_t)seq_len + (size_t)seq_pos;
+            int    token_id     = token_ids[token_offset];
+            if (token_id < 0) continue;
+
+            float       *output_row   = output + token_offset * channel_stride;
+            const float *token_row    = token_embedding + (size_t)token_id * channel_stride;
+            const float *position_row = position_embedding + (size_t)seq_pos * channel_stride;
+
+            for (int channel_idx = 0; channel_idx < channels; channel_idx++) {
+                output_row[channel_idx] = token_row[channel_idx] + position_row[channel_idx];
             }
         }
     }
 }
 
-void encoder_backward(float *dwte, float *dwpe, const float *dout, const int *inp,
-                      int B, int T, int C) {
-    for (int b = 0; b < B; b++) {
-        for (int t = 0; t < T; t++) {
-            const float *dout_bt = dout + ((size_t)b * T + t) * C;
-            int token            = inp[(size_t)b * T + t];
-            float       *dwte_ix = dwte + (size_t)token * C;
-            float       *dwpe_t  = dwpe + (size_t)t * C;
+void embedding_backward(float *grad_token_embedding, float *grad_position_embedding,
+                        const float *grad_output, const int *token_ids,
+                        int batch_size, int seq_len, int channels) {
+    if (!grad_token_embedding || !grad_position_embedding || !grad_output || !token_ids) return;
+    if (batch_size <= 0 || seq_len <= 0 || channels <= 0) return;
 
-            for (int c = 0; c < C; c++) {
-                dwte_ix[c] += dout_bt[c];
-                dwpe_t[c]  += dout_bt[c];
+    size_t channel_stride = (size_t)channels;
+    for (int batch_idx = 0; batch_idx < batch_size; batch_idx++) {
+        for (int seq_pos = 0; seq_pos < seq_len; seq_pos++) {
+            size_t token_offset = (size_t)batch_idx * (size_t)seq_len + (size_t)seq_pos;
+            int    token_id     = token_ids[token_offset];
+            if (token_id < 0) continue;
+
+            const float *grad_out_row = grad_output + token_offset * channel_stride;
+            float       *grad_tok_row = grad_token_embedding + (size_t)token_id * channel_stride;
+            float       *grad_pos_row = grad_position_embedding + (size_t)seq_pos * channel_stride;
+
+            for (int channel_idx = 0; channel_idx < channels; channel_idx++) {
+                float grad_val = grad_out_row[channel_idx];
+                grad_tok_row[channel_idx] += grad_val;
+                grad_pos_row[channel_idx] += grad_val;
             }
         }
     }

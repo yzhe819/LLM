@@ -1,142 +1,176 @@
 #include "unity.h"
-#include "test_helpers.h"
 #include "layers.h"
+#include "test_helpers.h"
 
 #include <stdlib.h>
 
-static void test_layernorm_forward_and_backward(void) {
-    const float x[4]  = {1.0f, 3.0f, 5.0f, 7.0f};
-    const float w0[4] = {2.0f, 2.0f, 2.0f, 2.0f};
-    const float b0[4] = {0.5f, -0.5f, 0.5f, -0.5f};
-    float y[4];
-    float y2[4];
-    float mean0[1];
-    float rstd0[1];
+enum {
+    SINGLE_CHANNELS   = 4,
+    GRAD_BATCH_SIZE   = 2,
+    GRAD_SEQ_LEN      = 2,
+    GRAD_CHANNELS     = 4,
+    GRAD_NUM_TOKENS   = GRAD_BATCH_SIZE * GRAD_SEQ_LEN,
+    GRAD_TOTAL_FLOATS = GRAD_NUM_TOKENS * GRAD_CHANNELS,
+    PAR_BATCH_SIZE    = 2,
+    PAR_SEQ_LEN       = 32,
+    PAR_CHANNELS      = 16,
+    WIDE_CHANNELS     = LLM_LAYERNORM_STACK_MAX_CHANNELS + 16,
+    WIDE_SEQ_LEN      = 4
+};
 
-    layernorm_forward(y, mean0, rstd0, x, w0, b0, 1, 1, 4);
-    layernorm_forward(y2, NULL, NULL, x, w0, b0, 1, 1, 4);
-    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 4.0f, mean0[0]);
-    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 1.0f / sqrtf(5.0f + 1e-5f), rstd0[0]);
-    TEST_ASSERT_EQUAL_FLOAT_ARRAY(y, y2, 4, 1e-6f);
+static const uint64_t LAYERNORM_RNG_SEED  = 7777ULL;
+static const float    SINGLE_EXPECTED_AVG = 4.0f;
+static const float    SINGLE_EXPECTED_VAR = 5.0f;
+static const float    PARAM_PERTURB_SCALE = 0.1f;
+static const float    EXACT_TOL           = 1e-6f;
+static const float    PAR_ACT_TOL         = 1e-5f;
+static const float    PAR_PARAM_TOL       = 1e-4f;
 
-    const int B = 2;
-    const int T = 2;
-    const int C = 4;
-    const int N = B * T * C;
+typedef struct {
+    float       *input;
+    float       *weight;
+    float       *bias;
+    const float *grad_output;
+    float        scratch_out[GRAD_TOTAL_FLOATS];
+    float        scratch_mean[GRAD_NUM_TOKENS];
+    float        scratch_inv_std[GRAD_NUM_TOKENS];
+} LayerNormLossContext;
 
-    float inp[16] = {
+static float eval_layernorm_loss(void *raw_context) {
+    LayerNormLossContext *ctx = (LayerNormLossContext *)raw_context;
+    layernorm_forward(ctx->scratch_out, ctx->scratch_mean, ctx->scratch_inv_std,
+                      ctx->input, ctx->weight, ctx->bias,
+                      GRAD_BATCH_SIZE, GRAD_SEQ_LEN, GRAD_CHANNELS);
+    return test_dot_product_loss(ctx->scratch_out, ctx->grad_output, GRAD_TOTAL_FLOATS);
+}
+
+static void test_layernorm_forward_mean_inv_std_and_nullable_inference_stats(void) {
+    const float input[SINGLE_CHANNELS]  = {1.0f, 3.0f, 5.0f, 7.0f};
+    const float weight[SINGLE_CHANNELS] = {2.0f, 2.0f, 2.0f, 2.0f};
+    const float bias[SINGLE_CHANNELS]   = {0.5f, -0.5f, 0.5f, -0.5f};
+    float output[SINGLE_CHANNELS]       = {0};
+    float infer_output[SINGLE_CHANNELS] = {0};
+    float mean_stat[1]                  = {0};
+    float inv_std_stat[1]               = {0};
+
+    layernorm_forward(output, mean_stat, inv_std_stat, input, weight, bias,
+                      LLM_INFER_BATCH_ONE, LLM_INFER_SEQ_ONE, SINGLE_CHANNELS);
+    layernorm_forward(infer_output, NULL, NULL, input, weight, bias,
+                      LLM_INFER_BATCH_ONE, LLM_INFER_SEQ_ONE, SINGLE_CHANNELS);
+
+    float expected_inv_std = 1.0f / sqrtf(SINGLE_EXPECTED_VAR + LLM_LAYERNORM_EPSILON);
+    TEST_ASSERT_FLOAT_WITHIN(EXACT_TOL, SINGLE_EXPECTED_AVG, mean_stat[0]);
+    TEST_ASSERT_FLOAT_WITHIN(EXACT_TOL, expected_inv_std, inv_std_stat[0]);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(output, infer_output, SINGLE_CHANNELS, EXACT_TOL);
+}
+
+static void test_layernorm_backward_matches_central_finite_differences(void) {
+    float input[GRAD_TOTAL_FLOATS] = {
         0.5f, -1.2f, 2.3f, 0.1f, -0.4f, 0.9f, -1.5f, 1.8f,
         1.1f,  0.3f, -0.7f, 2.0f, -2.1f, 0.4f,  0.8f, -0.2f
     };
-    float w[4] = {1.2f, 0.8f, -0.5f, 1.5f};
-    float b[4] = {0.1f, -0.2f, 0.3f, -0.4f};
-    const float dout[16] = {
+    float weight[GRAD_CHANNELS] = {1.2f, 0.8f, -0.5f, 1.5f};
+    float bias[GRAD_CHANNELS]   = {0.1f, -0.2f, 0.3f, -0.4f};
+    const float grad_output[GRAD_TOTAL_FLOATS] = {
         0.3f, -0.7f,  0.5f, 1.1f, -0.2f, 0.4f,  0.9f, -0.6f,
         0.8f,  0.1f, -0.3f, 0.2f, -0.5f, 0.7f, -0.9f,  0.6f
     };
 
-    float out[16];
-    float mean[4];
-    float rstd[4];
-    float tmp[16];
-    float tmp_mean[4];
-    float tmp_rstd[4];
-    float dinp[16] = {0};
-    float dw[4]    = {0};
-    float db[4]    = {0};
+    float output[GRAD_TOTAL_FLOATS]     = {0};
+    float mean[GRAD_NUM_TOKENS]         = {0};
+    float inv_std[GRAD_NUM_TOKENS]      = {0};
+    float grad_input[GRAD_TOTAL_FLOATS] = {0};
+    float grad_weight[GRAD_CHANNELS]    = {0};
+    float grad_bias[GRAD_CHANNELS]      = {0};
 
-    layernorm_forward(out, mean, rstd, inp, w, b, B, T, C);
-    layernorm_backward(dinp, dw, db, dout, inp, w, mean, rstd, B, T, C);
+    layernorm_forward(output, mean, inv_std, input, weight, bias,
+                      GRAD_BATCH_SIZE, GRAD_SEQ_LEN, GRAD_CHANNELS);
+    layernorm_backward(grad_input, grad_weight, grad_bias, grad_output, input, weight,
+                       mean, inv_std, GRAD_BATCH_SIZE, GRAD_SEQ_LEN, GRAD_CHANNELS);
 
-    const float  eps        = 1e-3f;
-    float       *targets[3] = {inp, w, b};
-    const float *grads[3]   = {dinp, dw, db};
-    const int    lens[3]    = {N, C, C};
-
-    for (int k = 0; k < 3; k++) {
-        for (int i = 0; i < lens[k]; i++) {
-            float orig = targets[k][i];
-
-            targets[k][i] = orig + eps;
-            layernorm_forward(tmp, tmp_mean, tmp_rstd, inp, w, b, B, T, C);
-            float loss_plus = test_dot_loss(tmp, dout, N);
-
-            targets[k][i] = orig - eps;
-            layernorm_forward(tmp, tmp_mean, tmp_rstd, inp, w, b, B, T, C);
-            float loss_minus = test_dot_loss(tmp, dout, N);
-
-            targets[k][i] = orig;
-            float numeric_grad = (loss_plus - loss_minus) / (2.0f * eps);
-            TEST_ASSERT_FLOAT_WITHIN(2e-3f, numeric_grad, grads[k][i]);
-        }
-    }
+    LayerNormLossContext loss_ctx = {
+        .input       = input,
+        .weight      = weight,
+        .bias        = bias,
+        .grad_output = grad_output
+    };
+    test_verify_finite_diff_grad(eval_layernorm_loss, &loss_ctx, input, grad_input,
+                                 GRAD_TOTAL_FLOATS, 1, TEST_GRAD_EPSILON, TEST_GRAD_ABS_TOL, 0.0f);
+    test_verify_finite_diff_grad(eval_layernorm_loss, &loss_ctx, weight, grad_weight,
+                                 GRAD_CHANNELS, 1, TEST_GRAD_EPSILON, TEST_GRAD_ABS_TOL, 0.0f);
+    test_verify_finite_diff_grad(eval_layernorm_loss, &loss_ctx, bias, grad_bias,
+                                 GRAD_CHANNELS, 1, TEST_GRAD_EPSILON, TEST_GRAD_ABS_TOL, 0.0f);
 }
 
-static void test_layernorm_parallel_matches_single_token_reference(void) {
-    const int B  = 2;
-    const int T  = 32; /* B*T = 64 >= 2 * LLM_PARALLEL_MIN_TOKENS -> triggers parallel path */
-    const int C  = 16;
-    const int BT = B * T;
-    const int N  = BT * C;
+static void verify_layernorm_matches_tokenwise_reference(int batch_size, int seq_len,
+                                                         int channels) {
+    size_t num_tokens   = (size_t)batch_size * (size_t)seq_len;
+    size_t total_floats = num_tokens * (size_t)channels;
+    size_t chan_count   = (size_t)channels;
 
-    float *inp      = MALLOC_CHECK((size_t)N * sizeof(float));
-    float *dout     = MALLOC_CHECK((size_t)N * sizeof(float));
-    float *out_par  = MALLOC_CHECK((size_t)N * sizeof(float));
-    float *out_ref  = MALLOC_CHECK((size_t)N * sizeof(float));
-    float *mean_par = MALLOC_CHECK((size_t)BT * sizeof(float));
-    float *rstd_par = MALLOC_CHECK((size_t)BT * sizeof(float));
-    float *mean_ref = MALLOC_CHECK((size_t)BT * sizeof(float));
-    float *rstd_ref = MALLOC_CHECK((size_t)BT * sizeof(float));
-    float *dinp_par = CALLOC_CHECK((size_t)N, sizeof(float));
-    float *dinp_ref = CALLOC_CHECK((size_t)N, sizeof(float));
-    float  w[16];
-    float  b[16];
-    float  dw_par[16] = {0};
-    float  db_par[16] = {0};
-    float  dw_ref[16] = {0};
-    float  db_ref[16] = {0};
+    /* Single contiguous arena keeps forward/backward comparison concise and leak-free. */
+    size_t arena_len = 6U * total_floats + 6U * chan_count + 4U * num_tokens;
+    float *arena     = (float *)CALLOC_CHECK(arena_len, sizeof(float));
+    float *cursor    = arena;
+    float *input       = cursor; cursor += total_floats;
+    float *grad_output = cursor; cursor += total_floats;
+    float *out_par     = cursor; cursor += total_floats;
+    float *out_ref     = cursor; cursor += total_floats;
+    float *gin_par     = cursor; cursor += total_floats;
+    float *gin_ref     = cursor; cursor += total_floats;
+    float *weight      = cursor; cursor += chan_count;
+    float *bias        = cursor; cursor += chan_count;
+    float *gw_par      = cursor; cursor += chan_count;
+    float *gb_par      = cursor; cursor += chan_count;
+    float *gw_ref      = cursor; cursor += chan_count;
+    float *gb_ref      = cursor; cursor += chan_count;
+    float *mean_par    = cursor; cursor += num_tokens;
+    float *rstd_par    = cursor; cursor += num_tokens;
+    float *mean_ref    = cursor; cursor += num_tokens;
+    float *rstd_ref    = cursor;
 
-    uint64_t rng = 7777ULL;
-    for (int i = 0; i < N; i++) {
-        inp[i]  = llm_rand_normal(&rng);
-        dout[i] = llm_rand_normal(&rng);
+    uint64_t rng = LAYERNORM_RNG_SEED;
+    for (size_t idx = 0; idx < total_floats; idx++) {
+        input[idx]       = llm_rand_normal(&rng);
+        grad_output[idx] = llm_rand_normal(&rng);
     }
-    for (int i = 0; i < C; i++) {
-        w[i] = 1.0f + 0.1f * llm_rand_normal(&rng);
-        b[i] = 0.1f * llm_rand_normal(&rng);
-    }
-
-    layernorm_forward(out_par, mean_par, rstd_par, inp, w, b, B, T, C);
-    layernorm_backward(dinp_par, dw_par, db_par, dout, inp, w, mean_par, rstd_par, B, T, C);
-
-    /* Run token-by-token (B=1, T=1) reference to verify parallel reduction matches identically. */
-    for (int bt = 0; bt < BT; bt++) {
-        size_t off = (size_t)bt * (size_t)C;
-        layernorm_forward(out_ref + off, mean_ref + bt, rstd_ref + bt, inp + off, w, b, 1, 1, C);
-        layernorm_backward(dinp_ref + off, dw_ref, db_ref, dout + off, inp + off, w,
-                           mean_ref + bt, rstd_ref + bt, 1, 1, C);
+    for (size_t chan = 0; chan < chan_count; chan++) {
+        weight[chan] = LLM_INIT_LAYERNORM_WEIGHT + PARAM_PERTURB_SCALE * llm_rand_normal(&rng);
+        bias[chan]   = PARAM_PERTURB_SCALE * llm_rand_normal(&rng);
     }
 
-    TEST_ASSERT_EQUAL_FLOAT_ARRAY(out_ref,  out_par,  (size_t)N, 1e-5f);
-    TEST_ASSERT_EQUAL_FLOAT_ARRAY(dinp_ref, dinp_par, (size_t)N, 1e-5f);
-    TEST_ASSERT_EQUAL_FLOAT_ARRAY(dw_ref,   dw_par,   (size_t)C, 1e-4f);
-    TEST_ASSERT_EQUAL_FLOAT_ARRAY(db_ref,   db_par,   (size_t)C, 1e-4f);
+    layernorm_forward(out_par, mean_par, rstd_par, input, weight, bias,
+                      batch_size, seq_len, channels);
+    layernorm_backward(gin_par, gw_par, gb_par, grad_output, input, weight,
+                       mean_par, rstd_par, batch_size, seq_len, channels);
 
-    free(inp);
-    free(dout);
-    free(out_par);
-    free(out_ref);
-    free(mean_par);
-    free(rstd_par);
-    free(mean_ref);
-    free(rstd_ref);
-    free(dinp_par);
-    free(dinp_ref);
+    for (size_t tok_idx = 0; tok_idx < num_tokens; tok_idx++) {
+        size_t offset = tok_idx * chan_count;
+        layernorm_forward(out_ref + offset, mean_ref + tok_idx, rstd_ref + tok_idx,
+                          input + offset, weight, bias,
+                          LLM_INFER_BATCH_ONE, LLM_INFER_SEQ_ONE, channels);
+        layernorm_backward(gin_ref + offset, gw_ref, gb_ref,
+                           grad_output + offset, input + offset, weight,
+                           mean_ref + tok_idx, rstd_ref + tok_idx,
+                           LLM_INFER_BATCH_ONE, LLM_INFER_SEQ_ONE, channels);
+    }
+
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(out_ref, out_par, total_floats, PAR_ACT_TOL);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(gin_ref, gin_par, total_floats, PAR_ACT_TOL);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(gw_ref,  gw_par,  chan_count,   PAR_PARAM_TOL);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(gb_ref,  gb_par,  chan_count,   PAR_PARAM_TOL);
+    free(arena);
+}
+
+static void test_layernorm_parallel_and_wide_channel_paths_match_reference(void) {
+    verify_layernorm_matches_tokenwise_reference(PAR_BATCH_SIZE, PAR_SEQ_LEN, PAR_CHANNELS);
+    verify_layernorm_matches_tokenwise_reference(LLM_INFER_BATCH_ONE, WIDE_SEQ_LEN, WIDE_CHANNELS);
 }
 
 int main(void) {
     UNITY_BEGIN();
-    RUN_TEST(test_layernorm_forward_and_backward);
-    RUN_TEST(test_layernorm_parallel_matches_single_token_reference);
+    RUN_TEST(test_layernorm_forward_mean_inv_std_and_nullable_inference_stats);
+    RUN_TEST(test_layernorm_backward_matches_central_finite_differences);
+    RUN_TEST(test_layernorm_parallel_and_wide_channel_paths_match_reference);
     return UNITY_END();
 }

@@ -5,138 +5,208 @@
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(sizeof(ParameterTensors) == NUM_PARAMETER_TENSORS * sizeof(float *),
-               "ParameterTensors field count mismatch");
-_Static_assert(sizeof(ActivationTensors) == NUM_ACTIVATION_TENSORS * sizeof(float *),
-               "ActivationTensors field count mismatch");
-_Static_assert(sizeof(GradActivationTensors) == NUM_GRAD_ACT_TENSORS * sizeof(float *),
-               "GradActivationTensors field count mismatch");
+_Static_assert(LLM_NUM_BLOCK_GRAD_TENSORS <= LLM_NUM_GRAD_ACT_TENSORS,
+               "Block gradient scratch count cannot exceed total gradient slices");
 
-static size_t checked_mul(size_t a, size_t b) {
-    if (a != 0 && b > SIZE_MAX / a) {
+static size_t checked_multiply(size_t left, size_t right) {
+    if (left != 0 && right > SIZE_MAX / left) {
         fprintf(stderr, "[ERROR] Tensor size multiplication overflow.\n");
         exit(EXIT_FAILURE);
     }
-    return a * b;
+    return left * right;
 }
 
-static size_t sum_sizes(const size_t *sizes, int count) {
-    size_t total = 0;
-    for (int i = 0; i < count; i++) {
-        if (sizes[i] > SIZE_MAX - total) {
+static size_t checked_dimension(int dimension) {
+    if (dimension < 0) {
+        fprintf(stderr, "[ERROR] Negative tensor dimension (%d).\n", dimension);
+        exit(EXIT_FAILURE);
+    }
+    return (size_t)dimension;
+}
+
+static size_t sum_slice_sizes(const size_t *slice_sizes, int num_slices) {
+    size_t total_floats = 0;
+    for (int index = 0; index < num_slices; index++) {
+        if (slice_sizes[index] > SIZE_MAX - total_floats) {
             fprintf(stderr, "[ERROR] Tensor arena size overflow.\n");
             exit(EXIT_FAILURE);
         }
-        total += sizes[i];
+        total_floats += slice_sizes[index];
     }
-    return total;
+    return total_floats;
 }
 
-float *tensor_alloc_arena(float **const *dst_ptrs, const size_t *sizes,
-                          int count, size_t *out_total) {
-    size_t total = sum_sizes(sizes, count);
-    (void)checked_mul(total, sizeof(float));
-    if (out_total) *out_total = total;
+float *tensor_alloc_arena(const TensorSlot *slots, const size_t *slice_sizes,
+                          int num_slices, size_t *out_total_floats) {
+    size_t total_floats = sum_slice_sizes(slice_sizes, num_slices);
+    (void)checked_multiply(total_floats, sizeof(float));
+    if (out_total_floats) *out_total_floats = total_floats;
 
-    float *memory = (float *)CALLOC_CHECK(total, sizeof(float));
-    float *cursor = memory;
-    for (int i = 0; i < count; i++) {
-        *(dst_ptrs[i]) = cursor;
-        cursor += sizes[i];
+    float *arena_memory = (float *)CALLOC_CHECK(total_floats, sizeof(float));
+    float *cursor       = arena_memory;
+    for (int index = 0; index < num_slices; index++) {
+        *(slots[index]) = cursor;
+        cursor += slice_sizes[index];
     }
-    return memory;
+    return arena_memory;
 }
 
-size_t tensor_fill_param_sizes(size_t param_sizes[NUM_PARAMETER_TENSORS], GPT2Config c) {
-    size_t Vp = (size_t)c.padded_vocab_size;
-    size_t C  = (size_t)c.channels;
-    size_t T  = (size_t)c.max_seq_len;
-    size_t L  = (size_t)c.num_layers;
+size_t tensor_fill_param_sizes(size_t param_sizes[LLM_NUM_PARAMETER_TENSORS],
+                               GPT2Config config) {
+    size_t padded_vocab_size = checked_dimension(config.padded_vocab_size);
+    size_t channels          = checked_dimension(config.channels);
+    size_t max_seq_len       = checked_dimension(config.max_seq_len);
+    size_t num_layers        = checked_dimension(config.num_layers);
 
-    const size_t sizes[NUM_PARAMETER_TENSORS] = {
-        Vp * C,                        T * C,                        /* wte, wpe           */
-        L * C,                         L * C,                        /* ln1w, ln1b         */
-        L * LLM_QKV_FACTOR * C * C,    L * LLM_QKV_FACTOR * C,       /* qkvw, qkvb         */
-        L * C * C,                     L * C,                        /* attprojw, attprojb */
-        L * C,                         L * C,                        /* ln2w, ln2b         */
-        L * LLM_MLP_EXPANSION * C * C, L * LLM_MLP_EXPANSION * C,    /* fcw, fcb           */
-        L * C * LLM_MLP_EXPANSION * C, L * C,                        /* fcprojw, fcprojb   */
-        C,                             C                             /* lnfw, lnfb         */
+    size_t layer_channels    = checked_multiply(num_layers, channels);
+    size_t layer_matrix      = checked_multiply(layer_channels, channels);
+    size_t qkv_channels      = checked_multiply(layer_channels, LLM_QKV_FACTOR);
+    size_t qkv_matrix        = checked_multiply(layer_matrix, LLM_QKV_FACTOR);
+    size_t mlp_channels      = checked_multiply(layer_channels, LLM_MLP_EXPANSION);
+    size_t mlp_matrix        = checked_multiply(layer_matrix, LLM_MLP_EXPANSION);
+
+    const size_t sizes[LLM_NUM_PARAMETER_TENSORS] = {
+        [LLM_PARAM_TOKEN_EMBEDDING]    = checked_multiply(padded_vocab_size, channels),
+        [LLM_PARAM_POSITION_EMBEDDING] = checked_multiply(max_seq_len, channels),
+        [LLM_PARAM_ATTN_NORM_WEIGHT]   = layer_channels,
+        [LLM_PARAM_ATTN_NORM_BIAS]     = layer_channels,
+        [LLM_PARAM_QKV_WEIGHT]         = qkv_matrix,
+        [LLM_PARAM_QKV_BIAS]           = qkv_channels,
+        [LLM_PARAM_ATTN_PROJ_WEIGHT]   = layer_matrix,
+        [LLM_PARAM_ATTN_PROJ_BIAS]     = layer_channels,
+        [LLM_PARAM_MLP_NORM_WEIGHT]    = layer_channels,
+        [LLM_PARAM_MLP_NORM_BIAS]      = layer_channels,
+        [LLM_PARAM_MLP_UP_WEIGHT]      = mlp_matrix,
+        [LLM_PARAM_MLP_UP_BIAS]        = mlp_channels,
+        [LLM_PARAM_MLP_DOWN_WEIGHT]    = mlp_matrix,
+        [LLM_PARAM_MLP_DOWN_BIAS]      = layer_channels,
+        [LLM_PARAM_FINAL_NORM_WEIGHT]  = channels,
+        [LLM_PARAM_FINAL_NORM_BIAS]    = channels
     };
     memcpy(param_sizes, sizes, sizeof(sizes));
-    return sum_sizes(param_sizes, NUM_PARAMETER_TENSORS);
+    return sum_slice_sizes(param_sizes, LLM_NUM_PARAMETER_TENSORS);
 }
 
-float *tensor_alloc_params(ParameterTensors *p, const size_t param_sizes[NUM_PARAMETER_TENSORS]) {
-    float **ptrs[NUM_PARAMETER_TENSORS] = {
-        &p->wte, &p->wpe, &p->ln1w, &p->ln1b,
-        &p->qkvw, &p->qkvb, &p->attprojw, &p->attprojb,
-        &p->ln2w, &p->ln2b, &p->fcw, &p->fcb,
-        &p->fcprojw, &p->fcprojb, &p->lnfw, &p->lnfb
+float *tensor_alloc_params(ParameterTensors *params,
+                           const size_t param_sizes[LLM_NUM_PARAMETER_TENSORS]) {
+    const TensorSlot slots[LLM_NUM_PARAMETER_TENSORS] = {
+        [LLM_PARAM_TOKEN_EMBEDDING]    = &params->token_embedding,
+        [LLM_PARAM_POSITION_EMBEDDING] = &params->position_embedding,
+        [LLM_PARAM_ATTN_NORM_WEIGHT]   = &params->attn_norm_weight,
+        [LLM_PARAM_ATTN_NORM_BIAS]     = &params->attn_norm_bias,
+        [LLM_PARAM_QKV_WEIGHT]         = &params->qkv_weight,
+        [LLM_PARAM_QKV_BIAS]           = &params->qkv_bias,
+        [LLM_PARAM_ATTN_PROJ_WEIGHT]   = &params->attn_proj_weight,
+        [LLM_PARAM_ATTN_PROJ_BIAS]     = &params->attn_proj_bias,
+        [LLM_PARAM_MLP_NORM_WEIGHT]    = &params->mlp_norm_weight,
+        [LLM_PARAM_MLP_NORM_BIAS]      = &params->mlp_norm_bias,
+        [LLM_PARAM_MLP_UP_WEIGHT]      = &params->mlp_up_weight,
+        [LLM_PARAM_MLP_UP_BIAS]        = &params->mlp_up_bias,
+        [LLM_PARAM_MLP_DOWN_WEIGHT]    = &params->mlp_down_weight,
+        [LLM_PARAM_MLP_DOWN_BIAS]      = &params->mlp_down_bias,
+        [LLM_PARAM_FINAL_NORM_WEIGHT]  = &params->final_norm_weight,
+        [LLM_PARAM_FINAL_NORM_BIAS]    = &params->final_norm_bias
     };
-    return tensor_alloc_arena(ptrs, param_sizes, NUM_PARAMETER_TENSORS, NULL);
+    return tensor_alloc_arena(slots, param_sizes, LLM_NUM_PARAMETER_TENSORS, NULL);
 }
 
-size_t tensor_fill_act_sizes(size_t act_sizes[NUM_ACTIVATION_TENSORS],
-                             GPT2Config c, int B, int T) {
-    size_t bt       = checked_mul((size_t)B, (size_t)T);
-    size_t C        = (size_t)c.channels;
-    size_t L        = (size_t)c.num_layers;
-    size_t Vp       = (size_t)c.padded_vocab_size;
-    size_t btc      = checked_mul(bt, C);
-    size_t l_bt     = checked_mul(L, bt);
-    size_t l_btc    = checked_mul(L, btc);
-    size_t bnh_tt   = checked_mul(checked_mul(bt, (size_t)c.num_heads), (size_t)T);
-    size_t l_bnh_tt = checked_mul(L, bnh_tt);
+size_t tensor_fill_act_sizes(size_t act_sizes[LLM_NUM_ACTIVATION_TENSORS],
+                             GPT2Config config, int batch_size, int seq_len) {
+    size_t batch_dim         = checked_dimension(batch_size);
+    size_t seq_dim           = checked_dimension(seq_len);
+    size_t channels          = checked_dimension(config.channels);
+    size_t num_layers        = checked_dimension(config.num_layers);
+    size_t num_heads         = checked_dimension(config.num_heads);
+    size_t padded_vocab_size = checked_dimension(config.padded_vocab_size);
 
-    const size_t sizes[NUM_ACTIVATION_TENSORS] = {
-        btc,                                                        /* encoded            */
-        l_btc, l_bt, l_bt,                                          /* ln1, mean, rstd    */
-        checked_mul(l_btc, LLM_QKV_FACTOR), l_btc,                  /* qkv, atty          */
-        bnh_tt, l_bnh_tt,                                           /* preatt (1L), att   */
-        l_btc, l_btc,                                               /* attproj, residual2 */
-        l_btc, l_bt, l_bt,                                          /* ln2, mean, rstd    */
-        checked_mul(l_btc, LLM_MLP_EXPANSION),                      /* fch                */
-        checked_mul(l_btc, LLM_MLP_EXPANSION),                      /* fch_gelu           */
-        l_btc, l_btc,                                               /* fcproj, residual3  */
-        btc, bt, bt,                                                /* lnf, mean, rstd    */
-        checked_mul(bt, Vp), bt                                     /* logits, losses     */
+    size_t tokens_per_batch  = checked_multiply(batch_dim, seq_dim);
+    size_t hidden_per_layer  = checked_multiply(tokens_per_batch, channels);
+    size_t all_layer_tokens  = checked_multiply(num_layers, tokens_per_batch);
+    size_t all_layer_hidden  = checked_multiply(num_layers, hidden_per_layer);
+    size_t scores_per_layer  = checked_multiply(checked_multiply(tokens_per_batch, num_heads),
+                                                seq_dim);
+    size_t all_layer_scores  = checked_multiply(num_layers, scores_per_layer);
+    size_t all_layer_mlp     = checked_multiply(all_layer_hidden, LLM_MLP_EXPANSION);
+
+    const size_t sizes[LLM_NUM_ACTIVATION_TENSORS] = {
+        hidden_per_layer,                                   /* encoded            */
+        all_layer_hidden, all_layer_tokens, all_layer_tokens, /* attn_norm + stats */
+        checked_multiply(all_layer_hidden, LLM_QKV_FACTOR), /* qkv                */
+        all_layer_hidden,                                   /* attn_output        */
+        scores_per_layer, all_layer_scores,                 /* attn_scores/weights*/
+        all_layer_hidden, all_layer_hidden,                 /* attn_proj/residual */
+        all_layer_hidden, all_layer_tokens, all_layer_tokens, /* mlp_norm + stats */
+        all_layer_mlp, all_layer_mlp,                       /* mlp_hidden/act     */
+        all_layer_hidden, all_layer_hidden,                 /* mlp_proj/residual  */
+        hidden_per_layer, tokens_per_batch, tokens_per_batch, /* final_norm + stats */
+        checked_multiply(tokens_per_batch, padded_vocab_size), /* logits          */
+        tokens_per_batch                                    /* losses             */
     };
     memcpy(act_sizes, sizes, sizeof(sizes));
-    return sum_sizes(act_sizes, NUM_ACTIVATION_TENSORS);
+    return sum_slice_sizes(act_sizes, LLM_NUM_ACTIVATION_TENSORS);
 }
 
-float *tensor_alloc_acts(ActivationTensors *a, const size_t act_sizes[NUM_ACTIVATION_TENSORS]) {
-    float **ptrs[NUM_ACTIVATION_TENSORS] = {
-        &a->encoded, &a->ln1, &a->ln1_mean, &a->ln1_rstd,
-        &a->qkv, &a->atty, &a->preatt, &a->att,
-        &a->attproj, &a->residual2, &a->ln2, &a->ln2_mean,
-        &a->ln2_rstd, &a->fch, &a->fch_gelu, &a->fcproj,
-        &a->residual3, &a->lnf, &a->lnf_mean, &a->lnf_rstd,
-        &a->logits, &a->losses
+float *tensor_alloc_acts(ActivationTensors *acts,
+                         const size_t act_sizes[LLM_NUM_ACTIVATION_TENSORS]) {
+    const TensorSlot slots[LLM_NUM_ACTIVATION_TENSORS] = {
+        &acts->encoded, &acts->attn_norm, &acts->attn_norm_mean, &acts->attn_norm_inv_std,
+        &acts->qkv, &acts->attn_output, &acts->attn_scores, &acts->attn_weights,
+        &acts->attn_proj, &acts->post_attn_residual, &acts->mlp_norm, &acts->mlp_norm_mean,
+        &acts->mlp_norm_inv_std, &acts->mlp_hidden, &acts->mlp_activated, &acts->mlp_proj,
+        &acts->post_mlp_residual, &acts->final_norm, &acts->final_norm_mean,
+        &acts->final_norm_inv_std, &acts->logits, &acts->losses
     };
-    return tensor_alloc_arena(ptrs, act_sizes, NUM_ACTIVATION_TENSORS, NULL);
+    return tensor_alloc_arena(slots, act_sizes, LLM_NUM_ACTIVATION_TENSORS, NULL);
 }
 
-float *tensor_alloc_grad_acts(GradActivationTensors *g, GPT2Config c,
-                              int B, int T, size_t *out_total) {
-    size_t bt     = checked_mul((size_t)B, (size_t)T);
-    size_t C      = (size_t)c.channels;
-    size_t btc    = checked_mul(bt, C);
-    size_t bnh_tt = checked_mul(checked_mul(bt, (size_t)c.num_heads), (size_t)T);
-    size_t Vp     = (size_t)c.padded_vocab_size;
+static void fill_grad_act_sizes(size_t grad_sizes[LLM_NUM_GRAD_ACT_TENSORS],
+                                GPT2Config config, int batch_size, int seq_len) {
+    size_t batch_dim         = checked_dimension(batch_size);
+    size_t seq_dim           = checked_dimension(seq_len);
+    size_t channels          = checked_dimension(config.channels);
+    size_t num_heads         = checked_dimension(config.num_heads);
+    size_t padded_vocab_size = checked_dimension(config.padded_vocab_size);
 
-    const size_t sizes[NUM_GRAD_ACT_TENSORS] = {
-        /* 10 contiguous per-layer scratch slices */
-        btc, btc, btc, checked_mul(btc, LLM_QKV_FACTOR), btc,
-        btc, btc, checked_mul(btc, LLM_MLP_EXPANSION), checked_mul(btc, LLM_MLP_EXPANSION), btc,
-        /* Cross-layer and output head slices */
-        btc, bnh_tt, bnh_tt, btc, checked_mul(bt, Vp), bt
+    size_t tokens_per_batch  = checked_multiply(batch_dim, seq_dim);
+    size_t hidden_per_layer  = checked_multiply(tokens_per_batch, channels);
+    size_t qkv_per_layer     = checked_multiply(hidden_per_layer, LLM_QKV_FACTOR);
+    size_t mlp_per_layer     = checked_multiply(hidden_per_layer, LLM_MLP_EXPANSION);
+    size_t scores_per_layer  = checked_multiply(checked_multiply(tokens_per_batch, num_heads),
+                                                seq_dim);
+    size_t logits_elements   = checked_multiply(tokens_per_batch, padded_vocab_size);
+
+    const size_t sizes[LLM_NUM_GRAD_ACT_TENSORS] = {
+        /* LLM_NUM_BLOCK_GRAD_TENSORS contiguous per-block scratch slices */
+        hidden_per_layer, hidden_per_layer, hidden_per_layer, qkv_per_layer,
+        hidden_per_layer, hidden_per_layer, hidden_per_layer, mlp_per_layer,
+        mlp_per_layer, hidden_per_layer,
+        /* Cross-block and output-head scratch slices */
+        hidden_per_layer, scores_per_layer, scores_per_layer,
+        hidden_per_layer, logits_elements, tokens_per_batch
     };
-    float **ptrs[NUM_GRAD_ACT_TENSORS] = {
-        &g->dresidual_in, &g->dresidual2, &g->dln1, &g->dqkv, &g->datty,
-        &g->dattproj, &g->dln2, &g->dfch, &g->dfch_gelu, &g->dfcproj,
-        &g->dresidual3, &g->dpreatt, &g->datt, &g->dlnf, &g->dlogits, &g->dlosses
+    memcpy(grad_sizes, sizes, sizeof(sizes));
+}
+
+size_t tensor_block_grad_scratch_floats(GPT2Config config, int batch_size, int seq_len) {
+    size_t grad_sizes[LLM_NUM_GRAD_ACT_TENSORS];
+    fill_grad_act_sizes(grad_sizes, config, batch_size, seq_len);
+    return sum_slice_sizes(grad_sizes, LLM_NUM_BLOCK_GRAD_TENSORS);
+}
+
+float *tensor_alloc_grad_acts(GradActivationTensors *act_grads, GPT2Config config,
+                              int batch_size, int seq_len, size_t *out_total_floats) {
+    size_t grad_sizes[LLM_NUM_GRAD_ACT_TENSORS];
+    fill_grad_act_sizes(grad_sizes, config, batch_size, seq_len);
+
+    const TensorSlot slots[LLM_NUM_GRAD_ACT_TENSORS] = {
+        &act_grads->grad_residual_input, &act_grads->grad_post_attn_residual,
+        &act_grads->grad_attn_norm, &act_grads->grad_qkv,
+        &act_grads->grad_attn_output, &act_grads->grad_attn_proj,
+        &act_grads->grad_mlp_norm, &act_grads->grad_mlp_hidden,
+        &act_grads->grad_mlp_activated, &act_grads->grad_mlp_proj,
+        &act_grads->grad_post_mlp_residual, &act_grads->grad_attn_scores,
+        &act_grads->grad_attn_weights, &act_grads->grad_final_norm,
+        &act_grads->grad_logits, &act_grads->grad_losses
     };
-    return tensor_alloc_arena(ptrs, sizes, NUM_GRAD_ACT_TENSORS, out_total);
+    return tensor_alloc_arena(slots, grad_sizes, LLM_NUM_GRAD_ACT_TENSORS, out_total_floats);
 }

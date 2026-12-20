@@ -11,371 +11,524 @@
  * - With `merges.txt`: applies GPT-2 pre-tokenization (contractions, words,
  *   numbers, punctuation, whitespace) and iteratively merges the lowest-rank
  *   adjacent byte pair using O(1) FNV-1a open-addressing hash tables.
- * - Merge keys are packed as `[uint8 len_a][bytes_a][bytes_b]` inside a single
- *   contiguous arena (1 allocation instead of ~50k per-merge mallocs).
+ * - Merge keys are packed as `[uint8 left_len][left_bytes][right_bytes]` inside
+ *   a single contiguous arena and addressed by `key_offset`.
  * - Without `merges.txt`: falls back to hash-accelerated longest-match with
  *   guaranteed 256-byte fallback so no input byte is ever dropped.
  */
 
-static uint64_t fnv1a_hash(const char *data, size_t len) {
-    uint64_t h = LLM_BPE_FNV_OFFSET;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint8_t)data[i];
-        h *= LLM_BPE_FNV_PRIME;
+struct BPEHashEntry {
+    size_t key_offset;
+    size_t key_length;
+    int    value;
+};
+
+enum {
+    CAPACITY_DOUBLING_FACTOR = 2,
+    INITIAL_ARENA_SLACK      = 1,
+    CONTRACTION_SHORT_LEN    = 2,
+    CONTRACTION_LONG_LEN     = 3,
+    UTF8_TWO_BYTE_WIDTH      = 2
+};
+
+static uint64_t fnv1a_hash(const char *data, size_t length) {
+    uint64_t hash = LLM_BPE_FNV1A_OFFSET_BASIS;
+    for (size_t index = 0; index < length; index++) {
+        hash ^= (uint8_t)data[index];
+        hash *= LLM_BPE_FNV1A_PRIME;
     }
-    return h;
+    return hash;
 }
 
-static void ht_init(BPEHashTable *ht, size_t min_items) {
-    size_t target = (min_items > SIZE_MAX / 4)
-                  ? (SIZE_MAX / 2)
-                  : (min_items * 2 + LLM_BPE_HT_SLACK);
-    size_t cap = LLM_BPE_HT_MIN_CAP;
-    while (cap < target && cap <= SIZE_MAX / 2) {
-        cap <<= 1;
+static const char *resolve_entry_key(const BPEHashEntry *entry,
+                                     const char *key_arena,
+                                     const Tokenizer *tokenizer) {
+    if (key_arena != NULL) {
+        return key_arena + entry->key_offset;
+    }
+    return tokenizer->token_table[entry->key_offset];
+}
+
+static void bpe_table_init(BPEHashTable *table, size_t min_items) {
+    size_t max_safe_items =
+        (SIZE_MAX / CAPACITY_DOUBLING_FACTOR - LLM_BPE_HASH_LOAD_SLACK) /
+        LLM_BPE_HASH_LOAD_FACTOR;
+    size_t target_capacity = (min_items > max_safe_items)
+                           ? (SIZE_MAX / CAPACITY_DOUBLING_FACTOR)
+                           : (min_items * LLM_BPE_HASH_LOAD_FACTOR + LLM_BPE_HASH_LOAD_SLACK);
+
+    size_t capacity = LLM_BPE_HASH_MIN_CAPACITY;
+    while (capacity < target_capacity && capacity <= SIZE_MAX / CAPACITY_DOUBLING_FACTOR) {
+        capacity <<= 1;
     }
 
-    ht->capacity = cap;
-    ht->entries  = (BPEHashEntry *)CALLOC_CHECK(cap, sizeof(BPEHashEntry));
-    for (size_t i = 0; i < cap; i++) {
-        ht->entries[i].val = -1;
+    table->capacity = capacity;
+    table->entries  = (BPEHashEntry *)CALLOC_CHECK(capacity, sizeof(BPEHashEntry));
+    for (size_t slot = 0; slot < capacity; slot++) {
+        table->entries[slot].value = LLM_BPE_HASH_EMPTY_VALUE;
     }
 }
 
-static size_t ht_find_slot(const BPEHashTable *ht, const char *key, uint32_t len) {
-    size_t mask = ht->capacity - 1;
-    size_t idx  = (size_t)fnv1a_hash(key, len) & mask;
-    while (ht->entries[idx].val != -1) {
-        if (ht->entries[idx].len == len && memcmp(ht->entries[idx].key, key, len) == 0) {
-            break;
+static size_t bpe_table_find_slot(const BPEHashTable *table, const char *key_arena,
+                                  const Tokenizer *tokenizer,
+                                  const char *key, size_t key_length) {
+    size_t mask = table->capacity - 1;
+    size_t slot = (size_t)fnv1a_hash(key, key_length) & mask;
+    while (table->entries[slot].value != LLM_BPE_HASH_EMPTY_VALUE) {
+        const BPEHashEntry *entry = &table->entries[slot];
+        if (entry->key_length == key_length) {
+            const char *stored_key = resolve_entry_key(entry, key_arena, tokenizer);
+            if (memcmp(stored_key, key, key_length) == 0) {
+                break;
+            }
         }
-        idx = (idx + 1) & mask;
+        slot = (slot + 1) & mask;
     }
-    return idx;
+    return slot;
 }
 
-static void ht_insert(BPEHashTable *ht, const char *key, uint32_t len, int32_t val) {
-    size_t idx = ht_find_slot(ht, key, len);
-    if (ht->entries[idx].val != -1) return; /* Keep first / lowest rank */
-    ht->entries[idx] = (BPEHashEntry){key, len, val};
-}
-
-static int32_t ht_lookup(const BPEHashTable *ht, const char *key, uint32_t len) {
-    if (!ht->entries || ht->capacity == 0) return -1;
-    return ht->entries[ht_find_slot(ht, key, len)].val;
-}
-
-/* Pack adjacent byte pair (a, b) into `[uint8 len_a][a][b]` lookup key. */
-static uint32_t pack_pair_key(char *dst, const char *a, size_t na, const char *b, size_t nb) {
-    dst[0] = (char)(uint8_t)na;
-    memcpy(dst + 1, a, na);
-    memcpy(dst + 1 + na, b, nb);
-    return (uint32_t)(1 + na + nb);
-}
-
-/* Inverse OpenAI GPT-2 printable-Unicode -> raw byte table (codepoints 0..511). */
-static void build_unicode_to_byte(int table[LLM_BPE_UNICODE_TABLE_SIZE]) {
-    int seen[LLM_BPE_BYTE_VOCAB] = {0};
-    for (int i = 0; i < LLM_BPE_UNICODE_TABLE_SIZE; i++) {
-        table[i] = -1;
+static void bpe_table_insert(BPEHashTable *table, const char *key_arena,
+                             const Tokenizer *tokenizer, const char *key,
+                             size_t key_offset, size_t key_length, int value) {
+    size_t slot = bpe_table_find_slot(table, key_arena, tokenizer, key, key_length);
+    if (table->entries[slot].value != LLM_BPE_HASH_EMPTY_VALUE) {
+        return; /* Preserve first / lowest-rank entry */
     }
-    for (int b = '!';  b <= '~';  b++) { table[b] = b; seen[b] = 1; }
-    for (int b = 0xA1; b <= 0xAC; b++) { table[b] = b; seen[b] = 1; }
-    for (int b = 0xAE; b <= 0xFF; b++) { table[b] = b; seen[b] = 1; }
+    table->entries[slot] = (BPEHashEntry){
+        .key_offset = key_offset,
+        .key_length = key_length,
+        .value      = value
+    };
+}
 
-    int extra = 0;
-    for (int b = 0; b < LLM_BPE_BYTE_VOCAB; b++) {
-        if (!seen[b]) {
-            table[LLM_BPE_BYTE_VOCAB + extra] = b;
-            extra++;
+static int bpe_table_lookup(const BPEHashTable *table, const char *key_arena,
+                            const Tokenizer *tokenizer,
+                            const char *key, size_t key_length) {
+    if (!table->entries || table->capacity == 0) return LLM_BPE_HASH_EMPTY_VALUE;
+    size_t slot = bpe_table_find_slot(table, key_arena, tokenizer, key, key_length);
+    return table->entries[slot].value;
+}
+
+/* Pack adjacent byte pair (left, right) into `[uint8 left_len][left][right]`. */
+static size_t pack_pair_key(char *dest, const char *left, size_t left_len,
+                            const char *right, size_t right_len) {
+    dest[0] = (char)(uint8_t)left_len;
+    memcpy(dest + LLM_BPE_PAIR_LEN_PREFIX_BYTES, left, left_len);
+    memcpy(dest + LLM_BPE_PAIR_LEN_PREFIX_BYTES + left_len, right, right_len);
+    return LLM_BPE_PAIR_LEN_PREFIX_BYTES + left_len + right_len;
+}
+
+/* Build inverse OpenAI GPT-2 printable-Unicode -> raw byte map (codepoints 0..511). */
+static void build_unicode_to_byte_table(int unicode_to_byte[LLM_BPE_UNICODE_TABLE_SIZE]) {
+    bool byte_seen[LLM_BPE_BYTE_VOCAB] = {false};
+    for (int index = 0; index < LLM_BPE_UNICODE_TABLE_SIZE; index++) {
+        unicode_to_byte[index] = LLM_TOKEN_ID_NONE;
+    }
+
+    for (int byte_val = LLM_GPT2_PRINTABLE_ASCII_FIRST;
+         byte_val <= LLM_GPT2_PRINTABLE_ASCII_LAST; byte_val++) {
+        unicode_to_byte[byte_val] = byte_val;
+        byte_seen[byte_val]       = true;
+    }
+    for (int byte_val = LLM_GPT2_PRINTABLE_LATIN1_A_FIRST;
+         byte_val <= LLM_GPT2_PRINTABLE_LATIN1_A_LAST; byte_val++) {
+        unicode_to_byte[byte_val] = byte_val;
+        byte_seen[byte_val]       = true;
+    }
+    for (int byte_val = LLM_GPT2_PRINTABLE_LATIN1_B_FIRST;
+         byte_val <= LLM_GPT2_PRINTABLE_LATIN1_B_LAST; byte_val++) {
+        unicode_to_byte[byte_val] = byte_val;
+        byte_seen[byte_val]       = true;
+    }
+
+    int shifted_offset = 0;
+    for (int byte_val = 0; byte_val < LLM_BPE_BYTE_VOCAB; byte_val++) {
+        if (!byte_seen[byte_val]) {
+            unicode_to_byte[LLM_BPE_BYTE_VOCAB + shifted_offset] = byte_val;
+            shifted_offset++;
         }
     }
 }
 
-static size_t decode_gpt2_symbol(const char *sym, char *out, size_t max_out,
+static size_t decode_gpt2_symbol(const char *symbol, char *out_bytes, size_t max_out,
                                  const int unicode_to_byte[LLM_BPE_UNICODE_TABLE_SIZE]) {
     size_t written = 0;
-    const unsigned char *p = (const unsigned char *)sym;
-    while (*p && written < max_out) {
-        uint32_t cp = 0;
-        if ((*p & 0x80U) == 0) {
-            cp = *p++;
-        } else if ((*p & 0xE0U) == 0xC0U && p[1]) {
-            cp = ((uint32_t)(p[0] & 0x1FU) << 6) | (uint32_t)(p[1] & 0x3FU);
-            p += 2;
+    const unsigned char *cursor = (const unsigned char *)symbol;
+    while (*cursor != '\0' && written < max_out) {
+        uint32_t codepoint = 0;
+        if ((cursor[0] & LLM_UTF8_ASCII_MASK) == 0) {
+            codepoint = *cursor++;
+        } else if ((cursor[0] & LLM_UTF8_2BYTE_MASK) == LLM_UTF8_2BYTE_PREFIX &&
+                   (cursor[1] & LLM_UTF8_CONT_MASK) == LLM_UTF8_CONT_PREFIX) {
+            codepoint = ((uint32_t)(cursor[0] & LLM_UTF8_2BYTE_LEAD_VALUE_MASK)
+                         << LLM_UTF8_CONT_SHIFT) |
+                        (uint32_t)(cursor[1] & LLM_UTF8_CONT_VALUE_MASK);
+            cursor += UTF8_TWO_BYTE_WIDTH;
         } else {
-            out[written++] = (char)(*p++);
+            out_bytes[written++] = (char)(*cursor++);
             continue;
         }
 
-        if (cp < LLM_BPE_UNICODE_TABLE_SIZE && unicode_to_byte[cp] >= 0) {
-            out[written++] = (char)(uint8_t)unicode_to_byte[cp];
-        } else if (cp < LLM_BPE_BYTE_VOCAB) {
-            out[written++] = (char)(uint8_t)cp;
+        if (codepoint < LLM_BPE_UNICODE_TABLE_SIZE && unicode_to_byte[codepoint] >= 0) {
+            out_bytes[written++] = (char)(uint8_t)unicode_to_byte[codepoint];
+        } else if (codepoint < LLM_BPE_BYTE_VOCAB) {
+            out_bytes[written++] = (char)(uint8_t)codepoint;
         }
     }
     return written;
 }
 
-static int load_merges_file(BPEEncoder *bpe, const char *path) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) return -1;
+/* Read one line, consuming any overflow tail past '\n' so long comments never split. */
+static bool read_merges_line(FILE *file, char *buffer, size_t buffer_size,
+                             bool *out_was_truncated) {
+    if (fgets(buffer, (int)buffer_size, file) == NULL) return false;
+    size_t raw_length = strlen(buffer);
+    bool truncated = (raw_length == buffer_size - 1 &&
+                      buffer[raw_length - 1] != '\n' && !feof(file));
+    if (truncated) {
+        int next_char = 0;
+        while ((next_char = fgetc(file)) != EOF && next_char != '\n') {
+        }
+    }
+    *out_was_truncated = truncated;
+    return true;
+}
+
+static LlmStatus count_merges_pass(FILE *file, size_t *out_rule_count,
+                                   size_t *out_arena_capacity) {
+    size_t rule_count     = 0;
+    size_t arena_capacity = INITIAL_ARENA_SLACK;
+    char   line_buffer[LLM_BPE_MAX_LINE_LEN];
+    bool   was_truncated  = false;
+
+    while (read_merges_line(file, line_buffer, sizeof(line_buffer), &was_truncated)) {
+        char *trimmed = llm_str_trim(line_buffer);
+        if (!trimmed || trimmed[0] == '\0' || trimmed[0] == '#') continue;
+        if (was_truncated) return LLM_STATUS_ERROR;
+
+        rule_count++;
+        if (rule_count > LLM_MAX_ALLOWED_MERGES) return LLM_STATUS_ERROR;
+        arena_capacity += strlen(trimmed) + LLM_BPE_PAIR_LEN_PREFIX_BYTES;
+    }
+
+    *out_rule_count     = rule_count;
+    *out_arena_capacity = arena_capacity;
+    return LLM_STATUS_OK;
+}
+
+static void parse_and_store_merge_rule(
+    BPEEncoder *encoder, char *trimmed_line,
+    const int unicode_to_byte[LLM_BPE_UNICODE_TABLE_SIZE],
+    size_t arena_capacity, size_t *arena_used, int *next_rank) {
+    char *space = strchr(trimmed_line, ' ');
+    if (!space) return;
+    *space = '\0';
+
+    char *right_symbol = llm_str_trim(space + 1);
+    if (!right_symbol || right_symbol[0] == '\0') return;
+
+    char left_bytes[LLM_BPE_BYTE_VOCAB];
+    char right_bytes[LLM_BPE_BYTE_VOCAB];
+    size_t left_len  = decode_gpt2_symbol(trimmed_line, left_bytes,
+                                          LLM_BPE_MAX_SYMBOL_BYTES, unicode_to_byte);
+    size_t right_len = decode_gpt2_symbol(right_symbol, right_bytes,
+                                          LLM_BPE_MAX_SYMBOL_BYTES, unicode_to_byte);
+    size_t needed_bytes = LLM_BPE_PAIR_LEN_PREFIX_BYTES + left_len + right_len;
+    if (left_len == 0 || right_len == 0 || *arena_used + needed_bytes > arena_capacity) {
+        return;
+    }
+
+    size_t key_offset = *arena_used;
+    char  *key_dest   = encoder->merge_key_arena + key_offset;
+    size_t key_length = pack_pair_key(key_dest, left_bytes, left_len, right_bytes, right_len);
+    *arena_used += key_length;
+    encoder->num_merges++;
+    bpe_table_insert(&encoder->merge_ranks, encoder->merge_key_arena, NULL,
+                     key_dest, key_offset, key_length, (*next_rank)++);
+}
+
+static LlmStatus load_merges_file(BPEEncoder *encoder, const char *merges_path) {
+    FILE *file = fopen(merges_path, "r");
+    if (!file) return LLM_STATUS_ERROR;
+
+    size_t rule_count     = 0;
+    size_t arena_capacity = 0;
+    if (count_merges_pass(file, &rule_count, &arena_capacity) != LLM_STATUS_OK) {
+        fclose(file);
+        return LLM_STATUS_ERROR;
+    }
+    rewind(file);
 
     int unicode_to_byte[LLM_BPE_UNICODE_TABLE_SIZE];
-    build_unicode_to_byte(unicode_to_byte);
+    build_unicode_to_byte_table(unicode_to_byte);
+    bpe_table_init(&encoder->merge_ranks, rule_count + LLM_BPE_HASH_LOAD_SLACK);
+    encoder->merge_key_arena = (char *)MALLOC_CHECK(arena_capacity);
 
-    /* Pass 1: count valid merge rules & bound total arena bytes */
-    size_t count = 0;
-    size_t arena_cap = 1;
-    char line[LLM_MAX_CONFIG_LINE_LEN];
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
-        count++;
-        if (count > LLM_MAX_ALLOWED_MERGES) {
-            fclose(fp);
-            return -1;
+    size_t arena_used    = 0;
+    int    next_rank     = 0;
+    char   line_buffer[LLM_BPE_MAX_LINE_LEN];
+    bool   was_truncated = false;
+
+    while (encoder->num_merges < rule_count &&
+           read_merges_line(file, line_buffer, sizeof(line_buffer), &was_truncated)) {
+        char *trimmed = llm_str_trim(line_buffer);
+        if (!trimmed || trimmed[0] == '\0' || trimmed[0] == '#' || was_truncated) {
+            continue;
         }
-        arena_cap += strlen(line) + 1;
-    }
-    rewind(fp);
-
-    /* Pass 2: decode each merge pair into the single contiguous arena */
-    ht_init(&bpe->merge_ranks, count + LLM_BPE_HT_SLACK);
-    bpe->merge_key_arena = (char *)MALLOC_CHECK(arena_cap);
-
-    size_t used = 0;
-    int32_t rank = 0;
-    while (fgets(line, sizeof(line), fp) != NULL && bpe->num_merges < count) {
-        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
-        char *sp = strchr(line, ' ');
-        if (!sp) continue;
-        *sp = '\0';
-
-        char *sym2 = sp + 1;
-        size_t l2 = strlen(sym2);
-        while (l2 > 0 && (sym2[l2 - 1] == '\n' || sym2[l2 - 1] == '\r' || sym2[l2 - 1] == ' ')) {
-            sym2[--l2] = '\0';
-        }
-
-        char left[LLM_BPE_BYTE_VOCAB];
-        char right[LLM_BPE_BYTE_VOCAB];
-        size_t n1 = decode_gpt2_symbol(line, left, LLM_BPE_MAX_SYMBOL_BYTES, unicode_to_byte);
-        size_t n2 = decode_gpt2_symbol(sym2, right, LLM_BPE_MAX_SYMBOL_BYTES, unicode_to_byte);
-        if (n1 == 0 || n2 == 0 || used + 1 + n1 + n2 > arena_cap) continue;
-
-        char *key = bpe->merge_key_arena + used;
-        uint32_t key_len = pack_pair_key(key, left, n1, right, n2);
-        used += key_len;
-        bpe->num_merges++;
-        ht_insert(&bpe->merge_ranks, key, key_len, rank++);
+        parse_and_store_merge_rule(encoder, trimmed, unicode_to_byte,
+                                   arena_capacity, &arena_used, &next_rank);
     }
 
-    fclose(fp);
-    bpe->has_merges = (bpe->num_merges > 0);
-    return 0;
+    fclose(file);
+    encoder->has_merges = (encoder->num_merges > 0);
+    return LLM_STATUS_OK;
 }
 
-int bpe_init(BPEEncoder *bpe, const Tokenizer *tok, const char *merges_path) {
-    if (!bpe || !tok || !tok->init_ok) return -1;
-    memset(bpe, 0, sizeof(BPEEncoder));
-    bpe->tok = tok;
+LlmStatus bpe_init(BPEEncoder *encoder, const Tokenizer *tokenizer,
+                   const char *merges_path) {
+    if (!encoder || !tokenizer || !tokenizer->is_initialized) return LLM_STATUS_ERROR;
+    memset(encoder, 0, sizeof(BPEEncoder));
+    encoder->tokenizer = tokenizer;
 
-    for (int i = 0; i < LLM_BPE_BYTE_VOCAB; i++) {
-        bpe->byte_to_id[i] = -1;
+    for (int byte_val = 0; byte_val < LLM_BPE_BYTE_VOCAB; byte_val++) {
+        encoder->byte_to_id[byte_val] = LLM_TOKEN_ID_NONE;
     }
-    ht_init(&bpe->vocab_map, tok->vocab_size);
+    bpe_table_init(&encoder->vocab_map, tokenizer->vocab_size);
 
-    for (uint32_t i = 0; i < tok->vocab_size; i++) {
-        int len = tok->token_lengths[i];
-        if (len > bpe->max_token_len) bpe->max_token_len = len;
-        if (len == 1) {
-            unsigned char byte_val = (unsigned char)tok->token_table[i][0];
-            if (bpe->byte_to_id[byte_val] == -1) {
-                bpe->byte_to_id[byte_val] = (int)i;
+    for (uint32_t token_id = 0; token_id < tokenizer->vocab_size; token_id++) {
+        int piece_length = tokenizer->token_lengths[token_id];
+        if (piece_length > encoder->max_token_len) {
+            encoder->max_token_len = piece_length;
+        }
+        if (piece_length == 1) {
+            unsigned char raw_byte = (unsigned char)tokenizer->token_table[token_id][0];
+            if (encoder->byte_to_id[raw_byte] == LLM_TOKEN_ID_NONE) {
+                encoder->byte_to_id[raw_byte] = (int)token_id;
             }
         }
-        if (len > 0) {
-            ht_insert(&bpe->vocab_map, tok->token_table[i], (uint32_t)len, (int32_t)i);
+        if (piece_length > 0) {
+            bpe_table_insert(&encoder->vocab_map, NULL, tokenizer,
+                             tokenizer->token_table[token_id],
+                             (size_t)token_id, (size_t)piece_length, (int)token_id);
         }
     }
 
-    if (merges_path && merges_path[0] && load_merges_file(bpe, merges_path) != 0) {
-        bpe_free(bpe);
-        return -1;
+    if (merges_path && merges_path[0] != '\0' &&
+        load_merges_file(encoder, merges_path) != LLM_STATUS_OK) {
+        bpe_free(encoder);
+        return LLM_STATUS_ERROR;
     }
-    return 0;
+    return LLM_STATUS_OK;
 }
 
-/* Split the next GPT-2 pre-tokenization chunk starting at text[pos]. */
-static size_t next_gpt2_chunk(const char *text, size_t pos, size_t text_len) {
-    size_t rem = text_len - pos;
-    const char *s = text + pos;
+/* Split the next GPT-2 pre-tokenization chunk starting at text[cursor]. */
+static size_t next_gpt2_chunk(const char *text, size_t cursor, size_t text_length) {
+    size_t remaining  = text_length - cursor;
+    const char *slice = text + cursor;
 
     /* English contractions: 's, 't, 'm, 'd, 're, 've, 'll */
-    if (s[0] == '\'' && rem >= 2) {
-        if (s[1] == 's' || s[1] == 't' || s[1] == 'm' || s[1] == 'd') return 2;
-        if (rem >= 3 && ((s[1] == 'r' && s[2] == 'e') ||
-                         (s[1] == 'v' && s[2] == 'e') ||
-                         (s[1] == 'l' && s[2] == 'l'))) {
-            return 3;
+    if (slice[0] == '\'' && remaining >= CONTRACTION_SHORT_LEN) {
+        if (slice[1] == 's' || slice[1] == 't' ||
+            slice[1] == 'm' || slice[1] == 'd') {
+            return CONTRACTION_SHORT_LEN;
+        }
+        if (remaining >= CONTRACTION_LONG_LEN &&
+            ((slice[1] == 'r' && slice[2] == 'e') ||
+             (slice[1] == 'v' && slice[2] == 'e') ||
+             (slice[1] == 'l' && slice[2] == 'l'))) {
+            return CONTRACTION_LONG_LEN;
         }
     }
 
-    /* Optional leading space attached to the following word/number/symbol */
-    size_t i = (s[0] == ' ' && rem >= 2 && !isspace((unsigned char)s[1])) ? 1 : 0;
-    unsigned char first = (unsigned char)s[i];
+    /* Optional leading space attached to the following word, number, or symbol */
+    size_t length = (slice[0] == ' ' && remaining >= CONTRACTION_SHORT_LEN &&
+                     !isspace((unsigned char)slice[1]))
+                  ? 1
+                  : 0;
+    unsigned char lead_byte = (unsigned char)slice[length];
 
-    if (isalpha(first)) {
-        while (i < rem && isalpha((unsigned char)s[i])) i++;
-        return i;
+    if (isalpha(lead_byte)) {
+        while (length < remaining && isalpha((unsigned char)slice[length])) length++;
+        return length;
     }
-    if (isdigit(first)) {
-        while (i < rem && isdigit((unsigned char)s[i])) i++;
-        return i;
+    if (isdigit(lead_byte)) {
+        while (length < remaining && isdigit((unsigned char)slice[length])) length++;
+        return length;
     }
-    if (!isspace(first)) {
-        while (i < rem && !isspace((unsigned char)s[i]) && !isalnum((unsigned char)s[i])) i++;
-        return i;
+    if (!isspace(lead_byte)) {
+        while (length < remaining &&
+               !isspace((unsigned char)slice[length]) &&
+               !isalnum((unsigned char)slice[length])) {
+            length++;
+        }
+        return length;
     }
 
     /* Whitespace run (leave final space attached to the next non-space token) */
-    while (i < rem && isspace((unsigned char)s[i])) i++;
-    if (i > 1 && pos + i < text_len && !isspace((unsigned char)s[i])) i--;
-    return i;
+    while (length < remaining && isspace((unsigned char)slice[length])) length++;
+    if (length > 1 && cursor + length < text_length &&
+        !isspace((unsigned char)slice[length])) {
+        length--;
+    }
+    return length;
 }
 
-/* Return index of the lowest-rank adjacent pair in pieces[0..n-1], or `n` if none. */
-static size_t find_best_merge(const BPEEncoder *bpe, const char *chunk,
-                              const size_t *offsets, const size_t *lengths, size_t n) {
-    char key[LLM_BPE_PAIR_KEY_BUF_LEN];
-    int32_t best_rank = LLM_BPE_RANK_NONE;
-    size_t best_pos = n;
+/* Return index of the lowest-rank adjacent pair in pieces[0..piece_count-1], or piece_count. */
+static size_t find_best_merge(const BPEEncoder *encoder, const char *chunk,
+                              const size_t *offsets, const size_t *lengths,
+                              size_t piece_count) {
+    char   pair_key[LLM_BPE_PAIR_KEY_BUFFER_LEN];
+    int    best_rank = LLM_BPE_RANK_NONE;
+    size_t best_pos  = piece_count;
 
-    for (size_t i = 0; i + 1 < n; i++) {
-        if (lengths[i] > LLM_BPE_MAX_SYMBOL_BYTES || lengths[i + 1] > LLM_BPE_MAX_SYMBOL_BYTES) {
+    for (size_t index = 0; index + 1 < piece_count; index++) {
+        if (lengths[index] > LLM_BPE_MAX_SYMBOL_BYTES ||
+            lengths[index + 1] > LLM_BPE_MAX_SYMBOL_BYTES) {
             continue;
         }
-        uint32_t key_len = pack_pair_key(key,
-                                         chunk + offsets[i], lengths[i],
-                                         chunk + offsets[i + 1], lengths[i + 1]);
-        int32_t rank = ht_lookup(&bpe->merge_ranks, key, key_len);
+        size_t key_length = pack_pair_key(pair_key,
+                                          chunk + offsets[index], lengths[index],
+                                          chunk + offsets[index + 1], lengths[index + 1]);
+        int rank = bpe_table_lookup(&encoder->merge_ranks, encoder->merge_key_arena,
+                                    NULL, pair_key, key_length);
         if (rank >= 0 && rank < best_rank) {
             best_rank = rank;
-            best_pos = i;
+            best_pos  = index;
         }
     }
     return best_pos;
 }
 
-/* Merge every adjacent occurrence matching the pair at `best_pos`. Returns new piece count. */
-static size_t merge_pair(const char *chunk, size_t *offsets, size_t *lengths,
-                         size_t n, size_t best_pos) {
-    const char *first  = chunk + offsets[best_pos];
-    size_t      len1   = lengths[best_pos];
-    const char *second = chunk + offsets[best_pos + 1];
-    size_t      len2   = lengths[best_pos + 1];
+/* Merge every adjacent occurrence matching the pair at `best_pos`. */
+static size_t merge_adjacent_pair(const char *chunk, size_t *offsets, size_t *lengths,
+                                  size_t piece_count, size_t best_pos) {
+    const char *left_bytes  = chunk + offsets[best_pos];
+    size_t      left_len    = lengths[best_pos];
+    const char *right_bytes = chunk + offsets[best_pos + 1];
+    size_t      right_len   = lengths[best_pos + 1];
 
-    size_t out_n = 0;
-    size_t i = 0;
-    while (i < n) {
-        int matches = (i + 1 < n) &&
-                      (lengths[i] == len1) &&
-                      (lengths[i + 1] == len2) &&
-                      (memcmp(chunk + offsets[i], first, len1) == 0) &&
-                      (memcmp(chunk + offsets[i + 1], second, len2) == 0);
-        if (matches) {
-            offsets[out_n] = offsets[i];
-            lengths[out_n] = len1 + len2;
-            out_n++;
-            i += 2;
+    size_t merged_count = 0;
+    size_t index        = 0;
+    while (index < piece_count) {
+        bool matches_pair = (index + 1 < piece_count) &&
+                            (lengths[index] == left_len) &&
+                            (lengths[index + 1] == right_len) &&
+                            (memcmp(chunk + offsets[index], left_bytes, left_len) == 0) &&
+                            (memcmp(chunk + offsets[index + 1], right_bytes, right_len) == 0);
+        if (matches_pair) {
+            offsets[merged_count] = offsets[index];
+            lengths[merged_count] = left_len + right_len;
+            merged_count++;
+            index += CAPACITY_DOUBLING_FACTOR;
         } else {
-            offsets[out_n] = offsets[i];
-            lengths[out_n] = lengths[i];
-            out_n++;
-            i++;
+            offsets[merged_count] = offsets[index];
+            lengths[merged_count] = lengths[index];
+            merged_count++;
+            index++;
         }
     }
-    return out_n;
+    return merged_count;
 }
 
-static int encode_chunk_bpe(const BPEEncoder *bpe, const char *chunk, size_t len,
+static int encode_chunk_bpe(const BPEEncoder *encoder, const char *chunk, size_t chunk_len,
                             int *out_tokens, int max_tokens) {
-    size_t offsets[LLM_BPE_MAX_WORD_LEN];
-    size_t lengths[LLM_BPE_MAX_WORD_LEN];
-    size_t n = (len < LLM_BPE_MAX_WORD_LEN) ? len : LLM_BPE_MAX_WORD_LEN;
+    size_t offsets[LLM_BPE_MAX_WORD_BYTES];
+    size_t lengths[LLM_BPE_MAX_WORD_BYTES];
+    size_t piece_count = (chunk_len < LLM_BPE_MAX_WORD_BYTES)
+                       ? chunk_len
+                       : LLM_BPE_MAX_WORD_BYTES;
 
-    for (size_t i = 0; i < n; i++) {
-        offsets[i] = i;
-        lengths[i] = 1;
+    for (size_t index = 0; index < piece_count; index++) {
+        offsets[index] = index;
+        lengths[index] = 1;
     }
 
-    while (n > 1) {
-        size_t best_pos = find_best_merge(bpe, chunk, offsets, lengths, n);
-        if (best_pos == n) break;
-        n = merge_pair(chunk, offsets, lengths, n, best_pos);
+    while (piece_count > 1) {
+        size_t best_pos = find_best_merge(encoder, chunk, offsets, lengths, piece_count);
+        if (best_pos == piece_count) break;
+        piece_count = merge_adjacent_pair(chunk, offsets, lengths, piece_count, best_pos);
     }
 
     int written = 0;
-    for (size_t i = 0; i < n && written < max_tokens; i++) {
-        int32_t tid = ht_lookup(&bpe->vocab_map, chunk + offsets[i], (uint32_t)lengths[i]);
-        if (tid >= 0) {
-            out_tokens[written++] = tid;
+    for (size_t index = 0; index < piece_count && written < max_tokens; index++) {
+        int token_id = bpe_table_lookup(&encoder->vocab_map, NULL, encoder->tokenizer,
+                                        chunk + offsets[index], lengths[index]);
+        if (token_id >= 0) {
+            out_tokens[written++] = token_id;
             continue;
         }
         /* Byte-level fallback guarantees no bytes are ever silently dropped */
-        for (size_t j = 0; j < lengths[i] && written < max_tokens; j++) {
-            int bid = bpe->byte_to_id[(unsigned char)chunk[offsets[i] + j]];
-            if (bid >= 0) out_tokens[written++] = bid;
+        for (size_t byte_idx = 0;
+             byte_idx < lengths[index] && written < max_tokens; byte_idx++) {
+            unsigned char raw_byte = (unsigned char)chunk[offsets[index] + byte_idx];
+            int byte_token = encoder->byte_to_id[raw_byte];
+            if (byte_token >= 0) out_tokens[written++] = byte_token;
         }
     }
     return written;
 }
 
-int bpe_encode(const BPEEncoder *bpe, const char *text, int *out_tokens, int max_tokens) {
-    if (!bpe || !bpe->tok || !text || !out_tokens || max_tokens <= 0) return 0;
+static int encode_without_merges(const BPEEncoder *encoder, const char *text,
+                                 size_t text_length, int *out_tokens, int max_tokens) {
+    size_t cursor  = 0;
+    int    written = 0;
 
-    size_t text_len = strlen(text);
-    size_t pos = 0;
-    int total = 0;
+    while (cursor < text_length && written < max_tokens) {
+        size_t remaining = text_length - cursor;
+        size_t max_piece = (remaining < (size_t)encoder->max_token_len)
+                         ? remaining
+                         : (size_t)encoder->max_token_len;
+        bool matched = false;
 
-    if (bpe->has_merges) {
-        while (pos < text_len && total < max_tokens) {
-            size_t clen = next_gpt2_chunk(text, pos, text_len);
-            if (clen > LLM_BPE_MAX_WORD_LEN) clen = LLM_BPE_MAX_WORD_LEN;
-            total += encode_chunk_bpe(bpe, text + pos, clen,
-                                      out_tokens + total, max_tokens - total);
-            pos += clen;
-        }
-        return total;
-    }
-
-    /* Without merges.txt: hash-accelerated longest-match + 256-byte fallback */
-    while (pos < text_len && total < max_tokens) {
-        size_t rem = text_len - pos;
-        size_t max_l = (rem < (size_t)bpe->max_token_len) ? rem : (size_t)bpe->max_token_len;
-        int matched = 0;
-
-        for (size_t l = max_l; l >= 1; l--) {
-            int32_t tid = ht_lookup(&bpe->vocab_map, text + pos, (uint32_t)l);
-            if (tid >= 0) {
-                out_tokens[total++] = tid;
-                pos += l;
-                matched = 1;
+        for (size_t length = max_piece; length >= 1; length--) {
+            int token_id = bpe_table_lookup(&encoder->vocab_map, NULL, encoder->tokenizer,
+                                            text + cursor, length);
+            if (token_id >= 0) {
+                out_tokens[written++] = token_id;
+                cursor += length;
+                matched = true;
                 break;
             }
         }
         if (!matched) {
-            int bid = bpe->byte_to_id[(unsigned char)text[pos++]];
-            if (bid >= 0) out_tokens[total++] = bid;
+            unsigned char raw_byte = (unsigned char)text[cursor++];
+            int byte_token = encoder->byte_to_id[raw_byte];
+            if (byte_token >= 0) out_tokens[written++] = byte_token;
         }
     }
-    return total;
+    return written;
 }
 
-void bpe_free(BPEEncoder *bpe) {
-    if (!bpe) return;
-    free(bpe->vocab_map.entries);
-    free(bpe->merge_ranks.entries);
-    free(bpe->merge_key_arena);
-    memset(bpe, 0, sizeof(BPEEncoder));
+int bpe_encode(const BPEEncoder *encoder, const char *text,
+               int *out_tokens, int max_tokens) {
+    if (!encoder || !encoder->tokenizer || !text || !out_tokens || max_tokens <= 0) {
+        return 0;
+    }
+
+    size_t text_length = strlen(text);
+    if (!encoder->has_merges) {
+        return encode_without_merges(encoder, text, text_length, out_tokens, max_tokens);
+    }
+
+    size_t cursor        = 0;
+    int    total_written = 0;
+    while (cursor < text_length && total_written < max_tokens) {
+        size_t chunk_len = next_gpt2_chunk(text, cursor, text_length);
+        if (chunk_len > LLM_BPE_MAX_WORD_BYTES) {
+            chunk_len = LLM_BPE_MAX_WORD_BYTES;
+        }
+        total_written += encode_chunk_bpe(encoder, text + cursor, chunk_len,
+                                          out_tokens + total_written,
+                                          max_tokens - total_written);
+        cursor += chunk_len;
+    }
+    return total_written;
+}
+
+void bpe_free(BPEEncoder *encoder) {
+    if (!encoder) return;
+    free(encoder->vocab_map.entries);
+    free(encoder->merge_ranks.entries);
+    free(encoder->merge_key_arena);
+    memset(encoder, 0, sizeof(BPEEncoder));
 }

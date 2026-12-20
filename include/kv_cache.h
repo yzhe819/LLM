@@ -3,33 +3,44 @@
 
 #include <stddef.h>
 #include "config.h"
+#include "constants.h"
 
-/* Single-token incremental KV cache and inference scratch arena. */
+/*
+ * Single-Token Incremental KV Cache and Inference Scratch Arena
+ *
+ * `kv_cache_shift_left` drops the oldest cached token to support unbounded
+ * sliding-window generation once `seq_len` reaches `config.max_seq_len`
+ * (an approximation under GPT-2's learned absolute position embeddings).
+ */
 typedef struct {
     GPT2Config config;
-    int        seq_len;     /* Cached token count currently populated */
-    float     *memory;      /* Owning contiguous float arena          */
+    int        seq_len;          /* Cached token count currently populated      */
+    float     *memory;           /* Owning contiguous float arena               */
     size_t     total_floats;
 
-    /* Layer KV caches stored head-major: (L, NH, maxT, hs) for contiguous head scans */
-    float     *k_cache;
-    float     *v_cache;
+    /* Layer KV caches stored head-major: (L, NH, maxT, head_dim) */
+    float     *key_cache;
+    float     *value_cache;
 
-    /* Single-token (B=1, T=1) scratch slices */
-    float     *x;           /* (C)      residual stream               */
-    float     *ln;          /* (C)      LayerNorm output              */
-    float     *qkv;         /* (3*C)    Q, K, V projection            */
-    float     *atty;        /* (C)      attention output              */
-    float     *proj;        /* (C)      linear projection output      */
-    float     *fch;         /* (4*C)    MLP hidden pre-GELU           */
-    float     *fch_gelu;    /* (4*C)    MLP hidden post-GELU          */
-    float     *att_scores;  /* (maxT)   per-head attention weights    */
-    float     *logits;      /* (Vp)     final vocabulary logits       */
+    /* Single-token (batch=1, seq=1) inference scratch slices */
+    float     *residual_stream;  /* (C)    active hidden state                  */
+    float     *norm_buffer;      /* (C)    LayerNorm output                     */
+    float     *qkv_buffer;       /* (3*C)  interleaved Q, K, V projection       */
+    float     *attn_output;      /* (C)    multi-head attention output          */
+    float     *proj_output;      /* (C)    linear projection output             */
+    float     *mlp_hidden;       /* (4*C)  MLP hidden pre-GELU                  */
+    float     *mlp_activated;    /* (4*C)  MLP hidden post-GELU                 */
+    float     *attn_scores;      /* (maxT) per-head causal attention scores     */
+    float     *logits;           /* (Vp)   final vocabulary logits              */
 } KVCache;
 
-int  kv_cache_init(KVCache *cache, GPT2Config config);
-void kv_cache_reset(KVCache *cache);
-void kv_cache_shift_left(KVCache *cache);
-void kv_cache_free(KVCache *cache);
+_Static_assert(offsetof(KVCache, logits) - offsetof(KVCache, key_cache) ==
+                   (LLM_KV_CACHE_NUM_SLICES - 1) * sizeof(float *),
+               "KVCache slice pointer count must match LLM_KV_CACHE_NUM_SLICES");
+
+LlmStatus kv_cache_init(KVCache *cache, GPT2Config config);
+void      kv_cache_reset(KVCache *cache);
+void      kv_cache_shift_left(KVCache *cache);
+void      kv_cache_free(KVCache *cache);
 
 #endif /* LLM_KV_CACHE_H */

@@ -1,216 +1,263 @@
 #include "unity.h"
-#include "test_helpers.h"
 #include "layers.h"
+#include "test_helpers.h"
 
 #include <stdlib.h>
 
-static void test_attention_forward_is_strictly_causal(void) {
-    const int B  = 1;
-    const int T  = 4;
-    const int C  = 4;
-    const int NH = 2;
+enum {
+    CAUSAL_BATCH_SIZE  = 1,
+    CAUSAL_SEQ_LEN     = 4,
+    CAUSAL_CHANNELS    = 4,
+    CAUSAL_NUM_HEADS   = 2,
+    CAUSAL_QKV_WIDTH   = LLM_QKV_FACTOR * CAUSAL_CHANNELS,
+    CAUSAL_IN_FLOATS   = CAUSAL_BATCH_SIZE * CAUSAL_SEQ_LEN * CAUSAL_QKV_WIDTH,
+    CAUSAL_OUT_FLOATS  = CAUSAL_BATCH_SIZE * CAUSAL_SEQ_LEN * CAUSAL_CHANNELS,
+    CAUSAL_ATTN_FLOATS = CAUSAL_BATCH_SIZE * CAUSAL_NUM_HEADS * CAUSAL_SEQ_LEN * CAUSAL_SEQ_LEN,
+    CAUSAL_EARLY_ELEMS = (CAUSAL_SEQ_LEN - 1) * CAUSAL_CHANNELS,
 
-    uint64_t rng = 99ULL;
-    float inp[48];
-    float inp_perturbed[48];
-    float out1[16];
-    float out2[16];
-    float preatt[32];
-    float att[32];
+    GRAD_BATCH_SIZE    = 2,
+    GRAD_SEQ_LEN       = 3,
+    GRAD_CHANNELS      = 4,
+    GRAD_NUM_HEADS     = 2,
+    GRAD_IN_FLOATS     = GRAD_BATCH_SIZE * GRAD_SEQ_LEN * LLM_QKV_FACTOR * GRAD_CHANNELS,
+    GRAD_OUT_FLOATS    = GRAD_BATCH_SIZE * GRAD_SEQ_LEN * GRAD_CHANNELS,
+    GRAD_ATTN_FLOATS   = GRAD_BATCH_SIZE * GRAD_NUM_HEADS * GRAD_SEQ_LEN * GRAD_SEQ_LEN,
 
-    for (int i = 0; i < 48; i++) {
-        inp[i] = llm_rand_normal(&rng) * 0.5f;
+    PAR_BATCH_SIZE     = 2,
+    PAR_SEQ_LEN        = LLM_ATTENTION_BLAS_MIN_SEQ_LEN + 4,
+    PAR_CHANNELS       = 16,
+    PAR_NUM_HEADS      = 4,
+    PAR_SPOT_SAMPLES   = 8,
+
+    KV_SEQ_LEN         = 6,
+    KV_CHANNELS        = 8,
+    KV_NUM_HEADS       = 2,
+    KV_QKV_WIDTH       = LLM_QKV_FACTOR * KV_CHANNELS,
+    KV_IN_FLOATS       = KV_SEQ_LEN * KV_QKV_WIDTH,
+    KV_OUT_FLOATS      = KV_SEQ_LEN * KV_CHANNELS,
+    KV_ATTN_FLOATS     = KV_NUM_HEADS * KV_SEQ_LEN * KV_SEQ_LEN
+};
+
+static const uint64_t CAUSAL_RNG_SEED     = 99ULL;
+static const uint64_t GRAD_RNG_SEED       = 321ULL;
+static const uint64_t PAR_RNG_SEED        = 54321ULL;
+static const uint64_t KV_RNG_SEED         = 8080ULL;
+static const float    INIT_INPUT_SCALE    = 0.4f;
+static const float    FUTURE_PERTURBATION = 10.0f;
+static const float    ROW_SUM_TOL         = 1e-4f;
+static const float    FORWARD_TOL         = 1e-5f;
+static const float    EXACT_TOL           = 1e-6f;
+static const float    BLAS_GRAD_TOL       = 3e-3f;
+
+typedef struct {
+    float       *qkv_input;
+    const float *grad_output;
+    float       *scratch_out;
+    float       *scratch_scores;
+    float       *scratch_weights;
+    int          batch_size;
+    int          seq_len;
+    int          channels;
+    int          num_heads;
+} AttentionLossContext;
+
+static float eval_attention_loss(void *raw_context) {
+    AttentionLossContext *ctx = (AttentionLossContext *)raw_context;
+    attention_forward(ctx->scratch_out, ctx->scratch_scores, ctx->scratch_weights,
+                      ctx->qkv_input, ctx->batch_size, ctx->seq_len,
+                      ctx->channels, ctx->num_heads);
+    size_t out_count = (size_t)ctx->batch_size * (size_t)ctx->seq_len * (size_t)ctx->channels;
+    return test_dot_product_loss(ctx->scratch_out, ctx->grad_output, out_count);
+}
+
+static void test_attention_forward_enforces_strict_causal_masking(void) {
+    uint64_t rng = CAUSAL_RNG_SEED;
+    float qkv_input[CAUSAL_IN_FLOATS]         = {0};
+    float perturbed_input[CAUSAL_IN_FLOATS]   = {0};
+    float baseline_out[CAUSAL_OUT_FLOATS]     = {0};
+    float perturbed_out[CAUSAL_OUT_FLOATS]    = {0};
+    float attn_scores[CAUSAL_ATTN_FLOATS]     = {0};
+    float attn_weights[CAUSAL_ATTN_FLOATS]    = {0};
+
+    for (int idx = 0; idx < CAUSAL_IN_FLOATS; idx++) {
+        qkv_input[idx] = llm_rand_normal(&rng) * INIT_INPUT_SCALE;
     }
-    attention_forward(out1, preatt, att, inp, B, T, C, NH);
+    attention_forward(baseline_out, attn_scores, attn_weights, qkv_input,
+                      CAUSAL_BATCH_SIZE, CAUSAL_SEQ_LEN, CAUSAL_CHANNELS, CAUSAL_NUM_HEADS);
 
-    for (int h = 0; h < NH; h++) {
-        for (int t = 0; t < T; t++) {
+    for (int head = 0; head < CAUSAL_NUM_HEADS; head++) {
+        for (int query_pos = 0; query_pos < CAUSAL_SEQ_LEN; query_pos++) {
             float row_sum = 0.0f;
-            for (int t2 = 0; t2 < T; t2++) {
-                float weight = att[(h * T + t) * T + t2];
-                if (t2 > t) {
-                    TEST_ASSERT_FLOAT_WITHIN(0.0f, 0.0f, weight);
+            for (int key_pos = 0; key_pos < CAUSAL_SEQ_LEN; key_pos++) {
+                float prob = attn_weights[(head * CAUSAL_SEQ_LEN + query_pos)
+                                          * CAUSAL_SEQ_LEN + key_pos];
+                if (key_pos > query_pos) {
+                    TEST_ASSERT_FLOAT_WITHIN(0.0f, 0.0f, prob);
                 } else {
-                    TEST_ASSERT_GREATER_OR_EQUAL(0.0f, weight);
-                    row_sum += weight;
+                    TEST_ASSERT_GREATER_OR_EQUAL(0.0f, prob);
+                    row_sum += prob;
                 }
             }
-            TEST_ASSERT_FLOAT_WITHIN(1e-5f, 1.0f, row_sum);
+            TEST_ASSERT_FLOAT_WITHIN(FORWARD_TOL, 1.0f, row_sum);
         }
     }
 
-    /* Perturbing the final token must not affect any earlier position's output. */
-    memcpy(inp_perturbed, inp, sizeof(inp));
-    for (int i = 0; i < 3 * C; i++) {
-        inp_perturbed[3 * (3 * C) + i] += 10.0f;
+    memcpy(perturbed_input, qkv_input, sizeof(qkv_input));
+    int last_tok_base = (CAUSAL_SEQ_LEN - 1) * CAUSAL_QKV_WIDTH;
+    for (int idx = 0; idx < CAUSAL_QKV_WIDTH; idx++) {
+        perturbed_input[last_tok_base + idx] += FUTURE_PERTURBATION;
     }
-    attention_forward(out2, preatt, att, inp_perturbed, B, T, C, NH);
-    TEST_ASSERT_EQUAL_FLOAT_ARRAY(out1, out2, (size_t)(3 * C), 1e-6f);
+    attention_forward(perturbed_out, attn_scores, attn_weights, perturbed_input,
+                      CAUSAL_BATCH_SIZE, CAUSAL_SEQ_LEN, CAUSAL_CHANNELS, CAUSAL_NUM_HEADS);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(baseline_out, perturbed_out, CAUSAL_EARLY_ELEMS, EXACT_TOL);
 }
 
-static void test_attention_backward_matches_finite_differences(void) {
-    const int B     = 2;
-    const int T     = 3;
-    const int C     = 4;
-    const int NH    = 2;
-    const int IN_N  = B * T * 3 * C;
-    const int OUT_N = B * T * C;
+static void test_attention_backward_matches_central_finite_differences(void) {
+    uint64_t rng = GRAD_RNG_SEED;
+    float qkv_input[GRAD_IN_FLOATS]      = {0};
+    float grad_output[GRAD_OUT_FLOATS]   = {0};
+    float output[GRAD_OUT_FLOATS]        = {0};
+    float attn_scores[GRAD_ATTN_FLOATS]  = {0};
+    float attn_weights[GRAD_ATTN_FLOATS] = {0};
+    float grad_input[GRAD_IN_FLOATS]     = {0};
+    float grad_scores[GRAD_ATTN_FLOATS]  = {0};
+    float grad_weights[GRAD_ATTN_FLOATS] = {0};
+    float scratch_out[GRAD_OUT_FLOATS]   = {0};
+    float scratch_scr[GRAD_ATTN_FLOATS]  = {0};
+    float scratch_wt[GRAD_ATTN_FLOATS]   = {0};
 
-    uint64_t rng = 321ULL;
-    float inp[72];
-    float dout[24];
-    float out[24];
-    float preatt[36];
-    float att[36];
-    float tmp_out[24];
-    float tmp_pre[36];
-    float tmp_att[36];
-    float dinp[72] = {0};
-    float dpre[36] = {0};
-    float datt[36] = {0};
-
-    for (int i = 0; i < IN_N; i++) {
-        inp[i] = llm_rand_normal(&rng) * 0.4f;
+    for (int idx = 0; idx < GRAD_IN_FLOATS; idx++) {
+        qkv_input[idx] = llm_rand_normal(&rng) * INIT_INPUT_SCALE;
     }
-    for (int i = 0; i < OUT_N; i++) {
-        dout[i] = llm_rand_normal(&rng) * 0.5f;
+    for (int idx = 0; idx < GRAD_OUT_FLOATS; idx++) {
+        grad_output[idx] = llm_rand_normal(&rng) * INIT_INPUT_SCALE;
     }
 
-    attention_forward(out, preatt, att, inp, B, T, C, NH);
-    attention_backward(dinp, dpre, datt, dout, inp, att, B, T, C, NH);
+    attention_forward(output, attn_scores, attn_weights, qkv_input,
+                      GRAD_BATCH_SIZE, GRAD_SEQ_LEN, GRAD_CHANNELS, GRAD_NUM_HEADS);
+    attention_backward(grad_input, grad_scores, grad_weights, grad_output,
+                       qkv_input, attn_weights,
+                       GRAD_BATCH_SIZE, GRAD_SEQ_LEN, GRAD_CHANNELS, GRAD_NUM_HEADS);
 
-    const float eps = 1e-3f;
-    for (int i = 0; i < IN_N; i++) {
-        float orig = inp[i];
-
-        inp[i] = orig + eps;
-        attention_forward(tmp_out, tmp_pre, tmp_att, inp, B, T, C, NH);
-        float loss_plus = test_dot_loss(tmp_out, dout, OUT_N);
-
-        inp[i] = orig - eps;
-        attention_forward(tmp_out, tmp_pre, tmp_att, inp, B, T, C, NH);
-        float loss_minus = test_dot_loss(tmp_out, dout, OUT_N);
-
-        inp[i] = orig;
-        float numeric_grad = (loss_plus - loss_minus) / (2.0f * eps);
-        TEST_ASSERT_FLOAT_WITHIN(2e-3f, numeric_grad, dinp[i]);
-    }
+    AttentionLossContext loss_ctx = {
+        .qkv_input       = qkv_input,
+        .grad_output     = grad_output,
+        .scratch_out     = scratch_out,
+        .scratch_scores  = scratch_scr,
+        .scratch_weights = scratch_wt,
+        .batch_size      = GRAD_BATCH_SIZE,
+        .seq_len         = GRAD_SEQ_LEN,
+        .channels        = GRAD_CHANNELS,
+        .num_heads       = GRAD_NUM_HEADS
+    };
+    test_verify_finite_diff_grad(eval_attention_loss, &loss_ctx, qkv_input, grad_input,
+                                 GRAD_IN_FLOATS, 1, TEST_GRAD_EPSILON, TEST_GRAD_ABS_TOL, 0.0f);
 }
 
-static void test_attention_multithreaded_path_forward_and_backward(void) {
-    const int B  = 2;
-    const int T  = 36;
-    const int C  = 16;
-    const int NH = 4;
-
-    size_t in_n  = (size_t)B * (size_t)T * LLM_QKV_FACTOR * (size_t)C;
-    size_t out_n = (size_t)B * (size_t)T * (size_t)C;
-    size_t att_n = (size_t)B * (size_t)NH * (size_t)T * (size_t)T;
-
-    float *inp  = MALLOC_CHECK(in_n * sizeof(float));
-    float *out  = CALLOC_CHECK(out_n, sizeof(float));
-    float *pre  = CALLOC_CHECK(att_n, sizeof(float));
-    float *att  = CALLOC_CHECK(att_n, sizeof(float));
-    float *dout = MALLOC_CHECK(out_n * sizeof(float));
-    float *dinp = CALLOC_CHECK(in_n, sizeof(float));
-    float *dpre = CALLOC_CHECK(att_n, sizeof(float));
-    float *datt = CALLOC_CHECK(att_n, sizeof(float));
-
-    uint64_t rng = 54321ULL;
-    for (size_t i = 0; i < in_n; i++) {
-        inp[i] = llm_rand_normal(&rng) * 0.3f;
-    }
-    for (size_t i = 0; i < out_n; i++) {
-        dout[i] = llm_rand_normal(&rng) * 0.3f;
-    }
-
-    attention_forward(out, pre, att, inp, B, T, C, NH);
-    attention_backward(dinp, dpre, datt, dout, inp, att, B, T, C, NH);
-
-    for (int b = 0; b < B; b++) {
-        for (int h = 0; h < NH; h++) {
-            float last_row_sum = 0.0f;
-            size_t head_base = ((size_t)b * (size_t)NH + (size_t)h) * (size_t)T * (size_t)T;
-            for (int t2 = 0; t2 < T; t2++) {
-                last_row_sum += att[head_base + (size_t)(T - 1) * (size_t)T + (size_t)t2];
+static void verify_causal_last_rows(const float *attn_weights,
+                                    int batch_size, int num_heads, int seq_len) {
+    for (int batch_idx = 0; batch_idx < batch_size; batch_idx++) {
+        for (int head = 0; head < num_heads; head++) {
+            float  last_row_sum = 0.0f;
+            size_t head_base    = ((size_t)batch_idx * (size_t)num_heads + (size_t)head)
+                                * (size_t)seq_len * (size_t)seq_len;
+            size_t last_row     = head_base + (size_t)(seq_len - 1) * (size_t)seq_len;
+            for (int key_pos = 0; key_pos < seq_len; key_pos++) {
+                last_row_sum += attn_weights[last_row + (size_t)key_pos];
             }
-            TEST_ASSERT_FLOAT_WITHIN(1e-4f, 1.0f, last_row_sum);
-            TEST_ASSERT_FLOAT_WITHIN(0.0f, 0.0f, att[head_base + 1]);
+            TEST_ASSERT_FLOAT_WITHIN(ROW_SUM_TOL, 1.0f, last_row_sum);
+            TEST_ASSERT_FLOAT_WITHIN(0.0f, 0.0f, attn_weights[head_base + 1]);
         }
     }
-    for (size_t i = 0; i < in_n; i++) {
-        TEST_ASSERT_FLOAT_IS_FINITE(dinp[i]);
-    }
-
-    /* Spot-check BLAS + parallel backward gradients against central finite differences. */
-    float *tmp_out = CALLOC_CHECK(out_n, sizeof(float));
-    float *tmp_pre = CALLOC_CHECK(att_n, sizeof(float));
-    float *tmp_att = CALLOC_CHECK(att_n, sizeof(float));
-    const float eps = 1e-3f;
-    size_t step = in_n / 8;
-    for (size_t idx = 0; idx < in_n; idx += step) {
-        float orig = inp[idx];
-
-        inp[idx] = orig + eps;
-        attention_forward(tmp_out, tmp_pre, tmp_att, inp, B, T, C, NH);
-        float lp = test_dot_loss(tmp_out, dout, (int)out_n);
-
-        inp[idx] = orig - eps;
-        attention_forward(tmp_out, tmp_pre, tmp_att, inp, B, T, C, NH);
-        float lm = test_dot_loss(tmp_out, dout, (int)out_n);
-
-        inp[idx] = orig;
-        float num = (lp - lm) / (2.0f * eps);
-        TEST_ASSERT_FLOAT_WITHIN(3e-3f, num, dinp[idx]);
-    }
-
-    free(tmp_out);
-    free(tmp_pre);
-    free(tmp_att);
-    free(inp);
-    free(out);
-    free(pre);
-    free(att);
-    free(dout);
-    free(dinp);
-    free(dpre);
-    free(datt);
 }
 
-static void test_attention_kv_step_matches_batched_forward(void) {
-    const int T  = 6;
-    const int C  = 8;
-    const int NH = 2;
+static void test_attention_multithreaded_blas_forward_and_backward(void) {
+    size_t in_count   = (size_t)PAR_BATCH_SIZE * (size_t)PAR_SEQ_LEN
+                      * LLM_QKV_FACTOR * (size_t)PAR_CHANNELS;
+    size_t out_count  = (size_t)PAR_BATCH_SIZE * (size_t)PAR_SEQ_LEN * (size_t)PAR_CHANNELS;
+    size_t attn_count = (size_t)PAR_BATCH_SIZE * (size_t)PAR_NUM_HEADS
+                      * (size_t)PAR_SEQ_LEN * (size_t)PAR_SEQ_LEN;
 
-    float inp[144]; /* T * 3 * C */
-    float out_full[48];
-    float preatt[72];
-    float att[72];
+    /* Single contiguous arena keeps test allocation & cleanup compact and leak-free. */
+    size_t total_floats = 2U * in_count + 3U * out_count + 6U * attn_count;
+    float *arena        = (float *)CALLOC_CHECK(total_floats, sizeof(float));
+    float *cursor       = arena;
+    float *qkv_input    = cursor; cursor += in_count;
+    float *grad_input   = cursor; cursor += in_count;
+    float *output       = cursor; cursor += out_count;
+    float *grad_output  = cursor; cursor += out_count;
+    float *scratch_out  = cursor; cursor += out_count;
+    float *attn_scores  = cursor; cursor += attn_count;
+    float *attn_weights = cursor; cursor += attn_count;
+    float *grad_scores  = cursor; cursor += attn_count;
+    float *grad_weights = cursor; cursor += attn_count;
+    float *scratch_scr  = cursor; cursor += attn_count;
+    float *scratch_wt   = cursor;
 
-    uint64_t rng = 8080ULL;
-    for (int i = 0; i < 144; i++) {
-        inp[i] = llm_rand_normal(&rng) * 0.5f;
+    uint64_t rng = PAR_RNG_SEED;
+    for (size_t idx = 0; idx < in_count; idx++) {
+        qkv_input[idx] = llm_rand_normal(&rng) * INIT_INPUT_SCALE;
     }
-    attention_forward(out_full, preatt, att, inp, 1, T, C, NH);
+    for (size_t idx = 0; idx < out_count; idx++) {
+        grad_output[idx] = llm_rand_normal(&rng) * INIT_INPUT_SCALE;
+    }
 
-    float k_layer[48] = {0};
-    float v_layer[48] = {0};
-    float scores[6]   = {0};
-    float out_step[8] = {0};
+    attention_forward(output, attn_scores, attn_weights, qkv_input,
+                      PAR_BATCH_SIZE, PAR_SEQ_LEN, PAR_CHANNELS, PAR_NUM_HEADS);
+    attention_backward(grad_input, grad_scores, grad_weights, grad_output,
+                       qkv_input, attn_weights,
+                       PAR_BATCH_SIZE, PAR_SEQ_LEN, PAR_CHANNELS, PAR_NUM_HEADS);
+    verify_causal_last_rows(attn_weights, PAR_BATCH_SIZE, PAR_NUM_HEADS, PAR_SEQ_LEN);
 
-    for (int pos = 0; pos < T; pos++) {
-        attention_kv_step(out_step, k_layer, v_layer, scores,
-                          inp + (size_t)pos * (size_t)(3 * C), T, pos, C, NH);
-        TEST_ASSERT_EQUAL_FLOAT_ARRAY(out_full + (size_t)pos * (size_t)C,
-                                      out_step, (size_t)C, 1e-5f);
+    AttentionLossContext loss_ctx = {
+        .qkv_input       = qkv_input,
+        .grad_output     = grad_output,
+        .scratch_out     = scratch_out,
+        .scratch_scores  = scratch_scr,
+        .scratch_weights = scratch_wt,
+        .batch_size      = PAR_BATCH_SIZE,
+        .seq_len         = PAR_SEQ_LEN,
+        .channels        = PAR_CHANNELS,
+        .num_heads       = PAR_NUM_HEADS
+    };
+    test_verify_finite_diff_grad(eval_attention_loss, &loss_ctx, qkv_input, grad_input,
+                                 in_count, in_count / PAR_SPOT_SAMPLES,
+                                 TEST_GRAD_EPSILON, BLAS_GRAD_TOL, 0.0f);
+    free(arena);
+}
+
+static void test_attention_kv_step_matches_full_sequence_forward(void) {
+    float qkv_input[KV_IN_FLOATS]     = {0};
+    float full_output[KV_OUT_FLOATS]  = {0};
+    float attn_scores[KV_ATTN_FLOATS] = {0};
+    float attn_weights[KV_ATTN_FLOATS] = {0};
+
+    uint64_t rng = KV_RNG_SEED;
+    for (int idx = 0; idx < KV_IN_FLOATS; idx++) {
+        qkv_input[idx] = llm_rand_normal(&rng) * INIT_INPUT_SCALE;
+    }
+    attention_forward(full_output, attn_scores, attn_weights, qkv_input,
+                      LLM_INFER_BATCH_ONE, KV_SEQ_LEN, KV_CHANNELS, KV_NUM_HEADS);
+
+    float key_cache[KV_OUT_FLOATS]   = {0};
+    float value_cache[KV_OUT_FLOATS] = {0};
+    float step_scores[KV_SEQ_LEN]    = {0};
+    float step_output[KV_CHANNELS]   = {0};
+
+    for (int pos = 0; pos < KV_SEQ_LEN; pos++) {
+        attention_kv_step(step_output, key_cache, value_cache, step_scores,
+                          qkv_input + (size_t)pos * (size_t)KV_QKV_WIDTH,
+                          KV_SEQ_LEN, pos, KV_CHANNELS, KV_NUM_HEADS);
+        TEST_ASSERT_EQUAL_FLOAT_ARRAY(full_output + (size_t)pos * (size_t)KV_CHANNELS,
+                                      step_output, (size_t)KV_CHANNELS, FORWARD_TOL);
     }
 }
 
 int main(void) {
     UNITY_BEGIN();
-    RUN_TEST(test_attention_forward_is_strictly_causal);
-    RUN_TEST(test_attention_backward_matches_finite_differences);
-    RUN_TEST(test_attention_multithreaded_path_forward_and_backward);
-    RUN_TEST(test_attention_kv_step_matches_batched_forward);
+    RUN_TEST(test_attention_forward_enforces_strict_causal_masking);
+    RUN_TEST(test_attention_backward_matches_central_finite_differences);
+    RUN_TEST(test_attention_multithreaded_blas_forward_and_backward);
+    RUN_TEST(test_attention_kv_step_matches_full_sequence_forward);
     return UNITY_END();
 }

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "config.h"
+#include "constants.h"
 #include "kv_cache.h"
 #include "tensor.h"
 
@@ -14,26 +15,26 @@ typedef struct {
     /* Parameters and parameter gradients */
     ParameterTensors      params;
     ParameterTensors      grads;
-    size_t                param_sizes[NUM_PARAMETER_TENSORS];
+    size_t                param_sizes[LLM_NUM_PARAMETER_TENSORS];
     float                *params_memory;
     float                *grads_memory;
     size_t                num_parameters;
 
-    /* AdamW moment buffers (lazily allocated on first update) */
-    float                *m_memory;
-    float                *v_memory;
+    /* AdamW moment buffers (lazily allocated on first optimizer update) */
+    float                *first_moments;
+    float                *second_moments;
 
-    /* Forward activations and backward scratch (lazily sized to B, T) */
+    /* Forward activations and backward scratch (lazily sized to batch_size, seq_len) */
     ActivationTensors     acts;
-    size_t                act_sizes[NUM_ACTIVATION_TENSORS];
+    size_t                act_sizes[LLM_NUM_ACTIVATION_TENSORS];
     float                *acts_memory;
     size_t                num_activations;
 
-    GradActivationTensors grads_acts;
-    float                *grads_acts_memory;
-    size_t                num_grad_acts;
+    GradActivationTensors act_grads;
+    float                *act_grads_memory;
+    size_t                num_act_grads;
 
-    /* Cached batch shape & inputs from the latest forward pass */
+    /* Cached batch shape & token buffers from the latest forward pass */
     int                   batch_size;
     int                   seq_len;
     int                  *inputs;
@@ -41,13 +42,20 @@ typedef struct {
     float                 mean_loss;
 } GPT2;
 
-void         gpt2_init_random(GPT2 *model, GPT2Config config, uint64_t *rng_state);
-void         gpt2_alloc_empty(GPT2 *model, GPT2Config config);
+/*
+ * Allocate zero-initialized parameter arena for `config`.
+ * Frees any pre-existing arenas on `*model` when `model` is already initialized
+ * (callers creating a stack `GPT2` for the first time MUST zero-initialize `GPT2 model = {0};`).
+ */
+LlmStatus    gpt2_alloc_empty(GPT2 *model, GPT2Config config);
+LlmStatus    gpt2_init_random(GPT2 *model, GPT2Config config, uint64_t *rng_state);
 void         gpt2_ensure_optimizer_state(GPT2 *model);
-int          gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int T);
-const float *gpt2_forward_step(const GPT2 *model, KVCache *cache, int token, int pos);
+LlmStatus    gpt2_forward(GPT2 *model, const int *inputs, const int *targets,
+                          int batch_size, int seq_len);
+const float *gpt2_forward_step(const GPT2 *model, KVCache *cache,
+                               int token_id, int cache_pos);
 void         gpt2_zero_grad(GPT2 *model);
-int          gpt2_backward(GPT2 *model);
+LlmStatus    gpt2_backward(GPT2 *model);
 void         gpt2_print_summary(const GPT2 *model);
 void         gpt2_free(GPT2 *model);
 

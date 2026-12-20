@@ -1,10 +1,17 @@
 CC ?= cc
-WARN_FLAGS := -Wall -Wextra -Werror -Wpedantic -Wshadow -Wstrict-prototypes \
-              -Wmissing-prototypes -Wundef -Wcast-qual -Wformat=2 -Wpointer-arith
-BASE_FLAGS := -std=c11 $(WARN_FLAGS) -Iinclude
-LDFLAGS    := -lm
+UNAME_S := $(shell uname -s)
 
-UNAME_S        := $(shell uname -s)
+POSIX_FLAGS := -D_POSIX_C_SOURCE=200809L \
+               $(if $(filter Darwin,$(UNAME_S)),-D_DARWIN_C_SOURCE,)
+WARN_FLAGS  := -Wall -Wextra -Werror -Wpedantic -Wshadow -Wstrict-prototypes \
+               -Wmissing-prototypes -Wundef -Wcast-qual -Wformat=2 -Wpointer-arith
+BASE_FLAGS  := -std=c11 $(POSIX_FLAGS) $(WARN_FLAGS) -Iinclude
+LDFLAGS     := -lm
+
+OPT_RELEASE  := -O3
+OPT_DEBUG    := -O0
+OPT_SANITIZE := -O1
+
 USE_OPENBLAS   ?= 0
 USE_ACCELERATE ?= $(if $(filter 1,$(USE_OPENBLAS)),0,$(if $(filter Darwin,$(UNAME_S)),1,0))
 USE_THREADS    ?= 1
@@ -21,20 +28,24 @@ ifeq ($(USE_THREADS),1)
 	LDFLAGS    += -pthread
 endif
 
-CFLAGS      := $(BASE_FLAGS) -O3
+CFLAGS      := $(BASE_FLAGS) $(OPT_RELEASE)
 DEP_FLAGS   := -MMD -MP
 TEST_CFLAGS := $(CFLAGS) -Itests/unity
-COV_CFLAGS  := $(BASE_FLAGS) -O0 -g -Itests/unity -fprofile-instr-generate -fcoverage-mapping
-SAN_FLAGS   ?= $(if $(filter Darwin,$(UNAME_S)),-fsanitize=undefined -fno-sanitize-recover=all,-fsanitize=address,undefined -fno-sanitize-recover=all)
+COV_CFLAGS  := $(BASE_FLAGS) $(OPT_DEBUG) -g -Itests/unity \
+               -fprofile-instr-generate -fcoverage-mapping
+SAN_DEFAULT := $(if $(filter Darwin,$(UNAME_S)),-fsanitize=undefined,-fsanitize=address,undefined)
+SAN_FLAGS   ?= $(SAN_DEFAULT) -fno-sanitize-recover=all
 SAN_ENV     := $(if $(filter Darwin,$(UNAME_S)),MallocScribble=1 MallocGuardEdges=1,)
-SAN_CFLAGS  := $(BASE_FLAGS) -O1 -g -Itests/unity $(SAN_FLAGS) -fno-omit-frame-pointer
+SAN_CFLAGS  := $(BASE_FLAGS) $(OPT_SANITIZE) -g -Itests/unity \
+               $(SAN_FLAGS) -fno-omit-frame-pointer
 SAN_LDFLAGS := $(LDFLAGS) $(SAN_FLAGS)
 
 LLVM_PROFDATA := $(if $(filter Darwin,$(UNAME_S)),xcrun llvm-profdata,llvm-profdata)
 LLVM_COV      := $(if $(filter Darwin,$(UNAME_S)),xcrun llvm-cov,llvm-cov)
 
 CORE_SRCS := \
-	src/core/config.c src/core/parallel.c src/core/signal_handler.c src/core/tensor.c src/core/utils.c \
+	src/core/config.c src/core/parallel.c src/core/signal_handler.c \
+	src/core/tensor.c src/core/utils.c \
 	src/nn/attention.c src/nn/cross_entropy.c src/nn/embedding.c src/nn/gelu.c \
 	src/nn/layernorm.c src/nn/matmul.c src/nn/residual.c \
 	src/model/kv_cache.c src/model/model.c \
@@ -49,6 +60,7 @@ UNIT_TESTS := \
 	test_matmul test_model test_optimizer test_parallel test_residual test_sampler \
 	test_signal_handler test_tensor test_tokenizer test_utils
 INTEGRATION_TESTS := test_train_resume
+ALL_TEST_NAMES    := $(UNIT_TESTS) test_main $(INTEGRATION_TESTS)
 
 BUILD_DIR := build
 OBJ_DIR   := $(BUILD_DIR)/obj
@@ -57,13 +69,34 @@ COV_DIR   := $(BUILD_DIR)/cov
 SAN_DIR   := $(BUILD_DIR)/san
 TARGET    := llm
 
-CORE_OBJS    := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(CORE_SRCS))
-MAIN_OBJ     := $(OBJ_DIR)/cli/main.o
-MAIN_LIB_OBJ := $(OBJ_DIR)/cli/main_lib.o
-UNITY_OBJ    := $(OBJ_DIR)/unity.o
-DEPS         := $(CORE_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) $(MAIN_LIB_OBJ:.o=.d) $(UNITY_OBJ:.o=.d)
-TEST_BINS    := $(addprefix $(TEST_DIR)/,$(UNIT_TESTS) test_main $(INTEGRATION_TESTS))
-PARITY_BIN   := $(TEST_DIR)/gpt2_parity_runner
+CORE_OBJS       := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(CORE_SRCS))
+MAIN_OBJ        := $(OBJ_DIR)/cli/main.o
+MAIN_LIB_OBJ    := $(OBJ_DIR)/cli/main_lib.o
+UNITY_OBJ       := $(OBJ_DIR)/unity.o
+TEST_BINS       := $(addprefix $(TEST_DIR)/,$(ALL_TEST_NAMES))
+NUM_TEST_SUITES := $(words $(TEST_BINS))
+PARITY_BIN      := $(TEST_DIR)/gpt2_parity_runner
+
+SAN_OBJ_DIR    := $(SAN_DIR)/obj
+SAN_BIN_DIR    := $(SAN_DIR)/tests
+SAN_CORE_OBJS  := $(patsubst src/%.c,$(SAN_OBJ_DIR)/%.o,$(CORE_SRCS))
+SAN_MAIN_LIB   := $(SAN_OBJ_DIR)/cli/main_lib.o
+SAN_UNITY_OBJ  := $(SAN_OBJ_DIR)/unity.o
+SAN_TEST_BINS  := $(addprefix $(SAN_BIN_DIR)/,$(ALL_TEST_NAMES))
+SAN_PARITY_BIN := $(SAN_BIN_DIR)/gpt2_parity_runner
+
+COV_OBJ_DIR     := $(COV_DIR)/obj
+COV_BIN_DIR     := $(COV_DIR)/tests
+COV_CORE_OBJS   := $(patsubst src/%.c,$(COV_OBJ_DIR)/%.o,$(CORE_SRCS))
+COV_MAIN_LIB    := $(COV_OBJ_DIR)/cli/main_lib.o
+COV_UNITY_OBJ   := $(COV_OBJ_DIR)/unity.o
+COV_TEST_BINS   := $(addprefix $(COV_BIN_DIR)/,$(ALL_TEST_NAMES))
+COV_OBJECT_ARGS := $(addprefix -object=,$(filter-out $(COV_BIN_DIR)/test_main,$(COV_TEST_BINS)))
+
+ALL_OBJS := $(CORE_OBJS) $(MAIN_OBJ) $(MAIN_LIB_OBJ) $(UNITY_OBJ) \
+            $(SAN_CORE_OBJS) $(SAN_MAIN_LIB) $(SAN_UNITY_OBJ) \
+            $(COV_CORE_OBJS) $(COV_MAIN_LIB) $(COV_UNITY_OBJ)
+DEPS     := $(ALL_OBJS:.o=.d)
 
 .PHONY: all pure test test-c test-py test-parity sanitize asan coverage clean
 
@@ -73,7 +106,7 @@ pure:
 	$(MAKE) clean
 	$(MAKE) USE_ACCELERATE=0 USE_OPENBLAS=0 USE_THREADS=0 all
 
-$(TEST_DIR) $(COV_DIR) $(SAN_DIR):
+$(TEST_DIR) $(COV_DIR) $(COV_BIN_DIR) $(SAN_DIR) $(SAN_BIN_DIR):
 	@mkdir -p $@
 
 $(OBJ_DIR)/%.o: src/%.c
@@ -88,26 +121,82 @@ $(UNITY_OBJ): tests/unity/unity.c tests/unity/unity.h
 	@mkdir -p $(dir $@)
 	$(CC) $(TEST_CFLAGS) $(DEP_FLAGS) -c tests/unity/unity.c -o $@
 
+$(SAN_OBJ_DIR)/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(SAN_CFLAGS) $(DEP_FLAGS) -c $< -o $@
+
+$(SAN_MAIN_LIB): $(MAIN_SRC)
+	@mkdir -p $(dir $@)
+	$(CC) $(SAN_CFLAGS) $(DEP_FLAGS) -DLLM_NO_MAIN -c $< -o $@
+
+$(SAN_UNITY_OBJ): tests/unity/unity.c tests/unity/unity.h
+	@mkdir -p $(dir $@)
+	$(CC) $(SAN_CFLAGS) $(DEP_FLAGS) -c tests/unity/unity.c -o $@
+
+$(COV_OBJ_DIR)/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(COV_CFLAGS) $(DEP_FLAGS) -c $< -o $@
+
+$(COV_MAIN_LIB): $(MAIN_SRC)
+	@mkdir -p $(dir $@)
+	$(CC) $(COV_CFLAGS) $(DEP_FLAGS) -DLLM_NO_MAIN -c $< -o $@
+
+$(COV_UNITY_OBJ): tests/unity/unity.c tests/unity/unity.h
+	@mkdir -p $(dir $@)
+	$(CC) $(BASE_FLAGS) $(OPT_DEBUG) -g -Itests/unity $(DEP_FLAGS) \
+		-c tests/unity/unity.c -o $@
+
 -include $(DEPS)
 
 $(TARGET): $(CORE_OBJS) $(MAIN_OBJ)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
-	@echo "Built ./$(TARGET) (USE_ACCELERATE=$(USE_ACCELERATE), USE_OPENBLAS=$(USE_OPENBLAS), USE_THREADS=$(USE_THREADS))"
+	@echo "Built ./$(TARGET) (USE_ACCELERATE=$(USE_ACCELERATE), \
+USE_OPENBLAS=$(USE_OPENBLAS), USE_THREADS=$(USE_THREADS))"
 
 $(TEST_DIR)/test_%: tests/unit/test_%.c $(CORE_OBJS) $(UNITY_OBJ) | $(TEST_DIR)
 	$(CC) $(TEST_CFLAGS) $< $(CORE_OBJS) $(UNITY_OBJ) -o $@ $(LDFLAGS)
 
-$(TEST_DIR)/test_main: tests/unit/test_main.c $(CORE_OBJS) $(MAIN_LIB_OBJ) $(UNITY_OBJ) | $(TEST_DIR)
+$(TEST_DIR)/test_main: tests/unit/test_main.c $(CORE_OBJS) $(MAIN_LIB_OBJ) $(UNITY_OBJ) \
+	| $(TEST_DIR)
 	$(CC) $(TEST_CFLAGS) $< $(CORE_OBJS) $(MAIN_LIB_OBJ) $(UNITY_OBJ) -o $@ $(LDFLAGS)
 
-$(TEST_DIR)/test_train_resume: tests/integration/test_train_resume.c $(CORE_OBJS) $(UNITY_OBJ) | $(TEST_DIR)
+$(TEST_DIR)/test_train_resume: tests/integration/test_train_resume.c \
+	$(CORE_OBJS) $(UNITY_OBJ) | $(TEST_DIR)
 	$(CC) $(TEST_CFLAGS) $< $(CORE_OBJS) $(UNITY_OBJ) -o $@ $(LDFLAGS)
 
 $(PARITY_BIN): tests/parity/gpt2_parity_runner.c $(CORE_OBJS) | $(TEST_DIR)
 	$(CC) $(CFLAGS) $< $(CORE_OBJS) -o $@ $(LDFLAGS)
 
+$(SAN_BIN_DIR)/test_%: tests/unit/test_%.c $(SAN_CORE_OBJS) $(SAN_UNITY_OBJ) | $(SAN_BIN_DIR)
+	$(CC) $(SAN_CFLAGS) $< $(SAN_CORE_OBJS) $(SAN_UNITY_OBJ) -o $@ $(SAN_LDFLAGS)
+
+$(SAN_BIN_DIR)/test_main: tests/unit/test_main.c \
+	$(SAN_CORE_OBJS) $(SAN_MAIN_LIB) $(SAN_UNITY_OBJ) | $(SAN_BIN_DIR)
+	$(CC) $(SAN_CFLAGS) $< $(SAN_CORE_OBJS) $(SAN_MAIN_LIB) $(SAN_UNITY_OBJ) \
+		-o $@ $(SAN_LDFLAGS)
+
+$(SAN_BIN_DIR)/test_train_resume: tests/integration/test_train_resume.c \
+	$(SAN_CORE_OBJS) $(SAN_UNITY_OBJ) | $(SAN_BIN_DIR)
+	$(CC) $(SAN_CFLAGS) $< $(SAN_CORE_OBJS) $(SAN_UNITY_OBJ) -o $@ $(SAN_LDFLAGS)
+
+$(SAN_PARITY_BIN): tests/parity/gpt2_parity_runner.c $(SAN_CORE_OBJS) | $(SAN_BIN_DIR)
+	$(CC) $(SAN_CFLAGS) $< $(SAN_CORE_OBJS) -o $@ $(SAN_LDFLAGS)
+
+$(COV_BIN_DIR)/test_%: tests/unit/test_%.c $(COV_CORE_OBJS) $(COV_UNITY_OBJ) | $(COV_BIN_DIR)
+	$(CC) $(COV_CFLAGS) $< $(COV_CORE_OBJS) $(COV_UNITY_OBJ) -o $@ $(LDFLAGS)
+
+$(COV_BIN_DIR)/test_main: tests/unit/test_main.c \
+	$(COV_CORE_OBJS) $(COV_MAIN_LIB) $(COV_UNITY_OBJ) | $(COV_BIN_DIR)
+	$(CC) $(COV_CFLAGS) $< $(COV_CORE_OBJS) $(COV_MAIN_LIB) $(COV_UNITY_OBJ) \
+		-o $@ $(LDFLAGS)
+
+$(COV_BIN_DIR)/test_train_resume: tests/integration/test_train_resume.c \
+	$(COV_CORE_OBJS) $(COV_UNITY_OBJ) | $(COV_BIN_DIR)
+	$(CC) $(COV_CFLAGS) $< $(COV_CORE_OBJS) $(COV_UNITY_OBJ) -o $@ $(LDFLAGS)
+
 test-c: $(TEST_BINS)
-	@set -e; for bin in $(TEST_BINS); do ./$$bin; done; echo "\nALL 24 C UNITY TEST SUITES PASSED!"
+	@set -e; for bin in $(TEST_BINS); do ./$$bin; done; \
+	echo "\nALL $(NUM_TEST_SUITES) C UNITY TEST SUITES PASSED!"
 
 test-py: $(TARGET)
 	python3 tests/integration/test_tools.py
@@ -117,58 +206,25 @@ test-parity: $(PARITY_BIN)
 
 test: test-c test-py test-parity
 
-sanitize: | $(SAN_DIR)
-	@set -e; \
-	$(CC) $(SAN_CFLAGS) -DLLM_NO_MAIN -c $(MAIN_SRC) -o $(SAN_DIR)/main_lib.o; \
-	$(CC) $(SAN_CFLAGS) -c tests/unity/unity.c -o $(SAN_DIR)/unity.o; \
-	SAN_OBJS=""; \
-	for f in $(CORE_SRCS); do \
-		base=$$(basename $$f .c); \
-		$(CC) $(SAN_CFLAGS) -c $$f -o $(SAN_DIR)/$$base.o; \
-		SAN_OBJS="$$SAN_OBJS $(SAN_DIR)/$$base.o"; \
-	done; \
-	for t in $(UNIT_TESTS); do \
-		$(CC) $(SAN_CFLAGS) tests/unit/$$t.c $$SAN_OBJS $(SAN_DIR)/unity.o -o $(SAN_DIR)/$$t $(SAN_LDFLAGS); \
-		$(SAN_ENV) $(SAN_DIR)/$$t > /dev/null; \
-	done; \
-	for t in $(INTEGRATION_TESTS); do \
-		$(CC) $(SAN_CFLAGS) tests/integration/$$t.c $$SAN_OBJS $(SAN_DIR)/unity.o -o $(SAN_DIR)/$$t $(SAN_LDFLAGS); \
-		$(SAN_ENV) $(SAN_DIR)/$$t > /dev/null; \
-	done; \
-	$(CC) $(SAN_CFLAGS) tests/unit/test_main.c $$SAN_OBJS $(SAN_DIR)/main_lib.o $(SAN_DIR)/unity.o -o $(SAN_DIR)/test_main $(SAN_LDFLAGS); \
-	$(SAN_ENV) $(SAN_DIR)/test_main > /dev/null; \
-	echo "ALL 24 C UNITY SUITES PASSED UNDER SANITIZERS ($(SAN_FLAGS))!"
+sanitize: $(SAN_TEST_BINS) $(SAN_PARITY_BIN) | $(TEST_DIR)
+	@set -e; for bin in $(SAN_TEST_BINS); do $(SAN_ENV) ./$$bin > /dev/null; done
+	@cp $(SAN_PARITY_BIN) $(PARITY_BIN)
+	python3 tests/parity/test_gpt2_parity.py
+	@echo "ALL $(NUM_TEST_SUITES) C UNITY SUITES + PARITY PASSED UNDER SANITIZERS ($(SAN_FLAGS))!"
 
 asan:
 	$(MAKE) SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" sanitize
 
-coverage: | $(COV_DIR)
+coverage: $(COV_TEST_BINS) | $(COV_DIR)
 	@rm -f $(COV_DIR)/*.profraw $(COV_DIR)/merged.profdata
-	@set -e; \
-	$(CC) $(COV_CFLAGS) -DLLM_NO_MAIN -c $(MAIN_SRC) -o $(COV_DIR)/main_lib.o; \
-	$(CC) $(BASE_FLAGS) -O0 -g -Itests/unity -c tests/unity/unity.c -o $(COV_DIR)/unity.o; \
-	COV_OBJS=""; \
-	for f in $(CORE_SRCS); do \
-		base=$$(basename $$f .c); \
-		$(CC) $(COV_CFLAGS) -c $$f -o $(COV_DIR)/$$base.o; \
-		COV_OBJS="$$COV_OBJS $(COV_DIR)/$$base.o"; \
-	done; \
-	COV_BINS=""; \
-	for t in $(UNIT_TESTS); do \
-		$(CC) $(COV_CFLAGS) tests/unit/$$t.c $$COV_OBJS $(COV_DIR)/unity.o -o $(COV_DIR)/$$t $(LDFLAGS); \
-		LLVM_PROFILE_FILE=$(COV_DIR)/$$t.profraw $(COV_DIR)/$$t > /dev/null; \
-		COV_BINS="$$COV_BINS -object=$(COV_DIR)/$$t"; \
-	done; \
-	for t in $(INTEGRATION_TESTS); do \
-		$(CC) $(COV_CFLAGS) tests/integration/$$t.c $$COV_OBJS $(COV_DIR)/unity.o -o $(COV_DIR)/$$t $(LDFLAGS); \
-		LLVM_PROFILE_FILE=$(COV_DIR)/$$t.profraw $(COV_DIR)/$$t > /dev/null; \
-		COV_BINS="$$COV_BINS -object=$(COV_DIR)/$$t"; \
-	done; \
-	$(CC) $(COV_CFLAGS) tests/unit/test_main.c $$COV_OBJS $(COV_DIR)/main_lib.o $(COV_DIR)/unity.o -o $(COV_DIR)/test_main $(LDFLAGS); \
-	LLVM_PROFILE_FILE=$(COV_DIR)/test_main.profraw $(COV_DIR)/test_main > /dev/null; \
-	$(LLVM_PROFDATA) merge -sparse $(COV_DIR)/*.profraw -o $(COV_DIR)/merged.profdata; \
-	echo "\n=== Clang llvm-cov Coverage Report (src/) ==="; \
-	$(LLVM_COV) report $(COV_DIR)/test_main $$COV_BINS -instr-profile=$(COV_DIR)/merged.profdata --ignore-filename-regex='tests/'
+	@set -e; for bin in $(COV_TEST_BINS); do \
+		name=$$(basename $$bin); \
+		LLVM_PROFILE_FILE=$(COV_DIR)/$$name.profraw ./$$bin > /dev/null; \
+	done
+	$(LLVM_PROFDATA) merge -sparse $(COV_DIR)/*.profraw -o $(COV_DIR)/merged.profdata
+	@echo "\n=== Clang llvm-cov Coverage Report (src/) ==="
+	$(LLVM_COV) report $(COV_BIN_DIR)/test_main $(COV_OBJECT_ARGS) \
+		-instr-profile=$(COV_DIR)/merged.profdata --ignore-filename-regex='tests/'
 
 clean:
 	rm -rf $(BUILD_DIR) $(TARGET)

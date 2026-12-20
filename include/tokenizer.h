@@ -1,6 +1,7 @@
 #ifndef LLM_TOKENIZER_H
 #define LLM_TOKENIZER_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "constants.h"
 
@@ -9,15 +10,15 @@ typedef struct {
     uint32_t  vocab_size;
     char    **token_table;
     int      *token_lengths;
-    int       init_ok;
+    bool      is_initialized;
     int       eot_token;
 } Tokenizer;
 
-int         tokenizer_init(Tokenizer *tok, const char *filename);
-const char *tokenizer_decode(const Tokenizer *tok, uint32_t token_id);
-int         tokenizer_encode_greedy(const Tokenizer *tok, const char *text,
+LlmStatus   tokenizer_init(Tokenizer *tokenizer, const char *filepath);
+const char *tokenizer_decode(const Tokenizer *tokenizer, uint32_t token_id);
+int         tokenizer_encode_greedy(const Tokenizer *tokenizer, const char *text,
                                     int *out_tokens, int max_tokens);
 void        tokenizer_safe_print(const char *piece);
-void        tokenizer_free(Tokenizer *tok);
+void        tokenizer_free(Tokenizer *tokenizer);
 
 #endif /* LLM_TOKENIZER_H */

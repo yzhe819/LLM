@@ -5,7 +5,9 @@
 #include <math.h>
 
 #if defined(USE_ACCELERATE)
+#ifndef ACCELERATE_NEW_LAPACK
 #define ACCELERATE_NEW_LAPACK
+#endif
 #include <Accelerate/Accelerate.h>
 #endif
 
@@ -18,90 +20,114 @@
  * Using sech^2(u) = 1 - tanh^2(u) prevents coshf() overflow for large |x|.
  */
 
+static inline float gelu_tanh_argument(float input_val) {
+    float cubic_term = LLM_GELU_CUBIC_COEFF * input_val * input_val * input_val;
+    return LLM_GELU_SCALING_FACTOR * (input_val + cubic_term);
+}
+
+static inline float gelu_from_tanh(float input_val, float tanh_val) {
+    return LLM_GELU_HALF * input_val * (1.0f + tanh_val);
+}
+
+static inline float gelu_derivative_from_tanh(float input_val, float tanh_val) {
+    float sech_squared = 1.0f - tanh_val * tanh_val;
+    float poly_deriv   = 1.0f + LLM_CUBIC_DERIV_COEFF * LLM_GELU_CUBIC_COEFF *
+                                    input_val * input_val;
+    return LLM_GELU_HALF * (1.0f + tanh_val) +
+           LLM_GELU_HALF * input_val * sech_squared * LLM_GELU_SCALING_FACTOR * poly_deriv;
+}
+
 typedef struct {
-    float       *out;
-    const float *inp;
-    const float *dout;
-} GeluCtx;
+    float       *output;
+    const float *input;
+} GeluForwardCtx;
 
-static void gelu_fwd_worker(size_t start, size_t end, int worker_id, void *raw_ctx) {
+static void gelu_forward_worker(size_t start_idx, size_t end_idx,
+                                int worker_id, void *raw_context) {
     (void)worker_id;
-    const GeluCtx *ctx = (const GeluCtx *)raw_ctx;
+    const GeluForwardCtx *ctx = (const GeluForwardCtx *)raw_context;
 
 #if defined(USE_ACCELERATE)
-    float arg[LLM_VEC_BLOCK_SIZE];
-    float th[LLM_VEC_BLOCK_SIZE];
+    float tanh_args[LLM_VECTOR_TILE_SIZE];
+    float tanh_vals[LLM_VECTOR_TILE_SIZE];
 
-    for (size_t base = start; base < end; base += LLM_VEC_BLOCK_SIZE) {
-        size_t rem   = end - base;
-        int    count = (rem < LLM_VEC_BLOCK_SIZE) ? (int)rem : LLM_VEC_BLOCK_SIZE;
-        for (int i = 0; i < count; i++) {
-            float x = ctx->inp[base + (size_t)i];
-            arg[i]  = LLM_GELU_SCALING_FACTOR * (x + LLM_GELU_CUBIC_COEFF * x * x * x);
+    for (size_t tile_start = start_idx; tile_start < end_idx; tile_start += LLM_VECTOR_TILE_SIZE) {
+        size_t remaining = end_idx - tile_start;
+        int    tile_len  =
+            (remaining < LLM_VECTOR_TILE_SIZE) ? (int)remaining : LLM_VECTOR_TILE_SIZE;
+        for (int tile_idx = 0; tile_idx < tile_len; tile_idx++) {
+            tanh_args[tile_idx] = gelu_tanh_argument(ctx->input[tile_start + (size_t)tile_idx]);
         }
-        vvtanhf(th, arg, &count);
-        for (int i = 0; i < count; i++) {
-            float x = ctx->inp[base + (size_t)i];
-            ctx->out[base + (size_t)i] = 0.5f * x * (1.0f + th[i]);
+        vvtanhf(tanh_vals, tanh_args, &tile_len);
+        for (int tile_idx = 0; tile_idx < tile_len; tile_idx++) {
+            size_t elem_idx     = tile_start + (size_t)tile_idx;
+            ctx->output[elem_idx] = gelu_from_tanh(ctx->input[elem_idx], tanh_vals[tile_idx]);
         }
     }
 #else
-    for (size_t i = start; i < end; i++) {
-        float x        = ctx->inp[i];
-        float cube     = LLM_GELU_CUBIC_COEFF * x * x * x;
-        float tanh_arg = LLM_GELU_SCALING_FACTOR * (x + cube);
-        ctx->out[i]    = 0.5f * x * (1.0f + tanhf(tanh_arg));
+    for (size_t elem_idx = start_idx; elem_idx < end_idx; elem_idx++) {
+        float input_val       = ctx->input[elem_idx];
+        float tanh_val        = tanhf(gelu_tanh_argument(input_val));
+        ctx->output[elem_idx] = gelu_from_tanh(input_val, tanh_val);
     }
 #endif
 }
 
-static void gelu_bwd_worker(size_t start, size_t end, int worker_id, void *raw_ctx) {
+typedef struct {
+    float       *grad_input;
+    const float *input;
+    const float *grad_output;
+} GeluBackwardCtx;
+
+static void gelu_backward_worker(size_t start_idx, size_t end_idx,
+                                 int worker_id, void *raw_context) {
     (void)worker_id;
-    const GeluCtx *ctx = (const GeluCtx *)raw_ctx;
+    const GeluBackwardCtx *ctx = (const GeluBackwardCtx *)raw_context;
 
 #if defined(USE_ACCELERATE)
-    float arg[LLM_VEC_BLOCK_SIZE];
-    float th[LLM_VEC_BLOCK_SIZE];
+    float tanh_args[LLM_VECTOR_TILE_SIZE];
+    float tanh_vals[LLM_VECTOR_TILE_SIZE];
 
-    for (size_t base = start; base < end; base += LLM_VEC_BLOCK_SIZE) {
-        size_t rem   = end - base;
-        int    count = (rem < LLM_VEC_BLOCK_SIZE) ? (int)rem : LLM_VEC_BLOCK_SIZE;
-        for (int i = 0; i < count; i++) {
-            float x = ctx->inp[base + (size_t)i];
-            arg[i]  = LLM_GELU_SCALING_FACTOR * (x + LLM_GELU_CUBIC_COEFF * x * x * x);
+    for (size_t tile_start = start_idx; tile_start < end_idx; tile_start += LLM_VECTOR_TILE_SIZE) {
+        size_t remaining = end_idx - tile_start;
+        int    tile_len  =
+            (remaining < LLM_VECTOR_TILE_SIZE) ? (int)remaining : LLM_VECTOR_TILE_SIZE;
+        for (int tile_idx = 0; tile_idx < tile_len; tile_idx++) {
+            tanh_args[tile_idx] = gelu_tanh_argument(ctx->input[tile_start + (size_t)tile_idx]);
         }
-        vvtanhf(th, arg, &count);
-        for (int i = 0; i < count; i++) {
-            size_t idx        = base + (size_t)i;
-            float  x          = ctx->inp[idx];
-            float  t          = th[i];
-            float  sech_sq    = 1.0f - t * t;
-            float  local_grad = 0.5f * (1.0f + t)
-                              + 0.5f * x * sech_sq * LLM_GELU_SCALING_FACTOR
-                                * (1.0f + 3.0f * LLM_GELU_CUBIC_COEFF * x * x);
-            ctx->out[idx] += local_grad * ctx->dout[idx];
+        vvtanhf(tanh_vals, tanh_args, &tile_len);
+        for (int tile_idx = 0; tile_idx < tile_len; tile_idx++) {
+            size_t elem_idx   = tile_start + (size_t)tile_idx;
+            float  local_grad = gelu_derivative_from_tanh(ctx->input[elem_idx],
+                                                          tanh_vals[tile_idx]);
+            ctx->grad_input[elem_idx] += local_grad * ctx->grad_output[elem_idx];
         }
     }
 #else
-    for (size_t i = start; i < end; i++) {
-        float x          = ctx->inp[i];
-        float cube       = LLM_GELU_CUBIC_COEFF * x * x * x;
-        float tanh_out   = tanhf(LLM_GELU_SCALING_FACTOR * (x + cube));
-        float sech_sq    = 1.0f - tanh_out * tanh_out;
-        float local_grad = 0.5f * (1.0f + tanh_out)
-                         + 0.5f * x * sech_sq * LLM_GELU_SCALING_FACTOR
-                           * (1.0f + 3.0f * LLM_GELU_CUBIC_COEFF * x * x);
-        ctx->out[i] += local_grad * ctx->dout[i];
+    for (size_t elem_idx = start_idx; elem_idx < end_idx; elem_idx++) {
+        float input_val  = ctx->input[elem_idx];
+        float tanh_val   = tanhf(gelu_tanh_argument(input_val));
+        float local_grad = gelu_derivative_from_tanh(input_val, tanh_val);
+        ctx->grad_input[elem_idx] += local_grad * ctx->grad_output[elem_idx];
     }
 #endif
 }
 
-void gelu_forward(float *out, const float *inp, size_t N) {
-    GeluCtx ctx = {.out = out, .inp = inp, .dout = NULL};
-    llm_parallel_for(N, LLM_PARALLEL_MIN_ELEMS, gelu_fwd_worker, &ctx);
+void gelu_forward(float *output, const float *input, size_t num_elements) {
+    if (num_elements == 0) return;
+
+    GeluForwardCtx ctx = {.output = output, .input = input};
+    llm_parallel_for(num_elements, LLM_PARALLEL_MIN_ELEMENTS, gelu_forward_worker, &ctx);
 }
 
-void gelu_backward(float *dinp, const float *inp, const float *dout, size_t N) {
-    GeluCtx ctx = {.out = dinp, .inp = inp, .dout = dout};
-    llm_parallel_for(N, LLM_PARALLEL_MIN_ELEMS, gelu_bwd_worker, &ctx);
+void gelu_backward(float *grad_input, const float *input, const float *grad_output,
+                   size_t num_elements) {
+    if (num_elements == 0) return;
+
+    GeluBackwardCtx ctx = {
+        .grad_input  = grad_input,
+        .input       = input,
+        .grad_output = grad_output
+    };
+    llm_parallel_for(num_elements, LLM_PARALLEL_MIN_ELEMENTS, gelu_backward_worker, &ctx);
 }

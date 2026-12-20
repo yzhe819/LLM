@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <setjmp.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,65 +30,138 @@ void setUp(void);
 void tearDown(void);
 void UnityBegin(const char *filename);
 int  UnityEnd(void);
-void UnityDefaultTestRun(UnityTestFunction func, const char *func_name, int func_line);
-void UnityFail(const char *msg, int line);
-void UnityIgnore(const char *msg, int line);
+void UnityDefaultTestRun(UnityTestFunction test_func, const char *func_name, int func_line);
+_Noreturn void UnityFail(const char *message, int line);
+_Noreturn void UnityIgnore(const char *message, int line);
 
-void UnityAssertEqualInt(long long expected, long long actual, const char *msg, int line);
+void UnityAssertEqualInt(long long expected, long long actual,
+                         const char *message, int line);
 void UnityAssertEqualUInt(unsigned long long expected, unsigned long long actual,
-                          const char *msg, int line);
-void UnityAssertEqualString(const char *expected, const char *actual, const char *msg, int line);
-void UnityAssertFloatWithin(float delta, float expected, float actual, const char *msg, int line);
+                          const char *message, int line);
+void UnityAssertEqualString(const char *expected, const char *actual,
+                            const char *message, int line);
+void UnityAssertFloatWithin(float delta, float expected, float actual,
+                            const char *message, int line);
 void UnityAssertEqualFloatArray(const float *expected, const float *actual,
-                                size_t n, float delta, int line);
+                                size_t count, float delta, int line);
 
-#define UNITY_BEGIN()  UnityBegin(__FILE__)
-#define UNITY_END()    UnityEnd()
-#define RUN_TEST(fn)   UnityDefaultTestRun((fn), #fn, __LINE__)
+#define UNITY_BEGIN()        UnityBegin(__FILE__)
+#define UNITY_END()          UnityEnd()
+#define RUN_TEST(test_func)  UnityDefaultTestRun((test_func), #test_func, __LINE__)
 
-#define TEST_FAIL_MESSAGE(m)   UnityFail((m), __LINE__)
-#define TEST_FAIL()            UnityFail("Explicit TEST_FAIL()", __LINE__)
-#define TEST_IGNORE_MESSAGE(m) UnityIgnore((m), __LINE__)
-#define TEST_IGNORE()          UnityIgnore("Ignored", __LINE__)
+#define TEST_FAIL_MESSAGE(message)    UnityFail((message), __LINE__)
+#define TEST_FAIL()                   UnityFail("Explicit TEST_FAIL()", __LINE__)
+#define TEST_IGNORE_MESSAGE(message)  UnityIgnore((message), __LINE__)
+#define TEST_IGNORE()                 UnityIgnore("Ignored", __LINE__)
 
-#define TEST_ASSERT(c)            do { if (!(c)) UnityFail("FALSE: " #c, __LINE__); } while (0)
-#define TEST_ASSERT_TRUE(c)       TEST_ASSERT(c)
-#define TEST_ASSERT_FALSE(c)      do { if (c) UnityFail("TRUE: " #c, __LINE__); } while (0)
-#define TEST_ASSERT_MESSAGE(c, m) do { if (!(c)) UnityFail((m), __LINE__); } while (0)
-#define TEST_ASSERT_NULL(p)       do { if ((p) != NULL) UnityFail("Expected NULL: " #p, __LINE__); } while (0)
-#define TEST_ASSERT_NOT_NULL(p)   do { if ((p) == NULL) UnityFail("Expected non-NULL: " #p, __LINE__); } while (0)
-#define TEST_ASSERT_EQUAL_PTR(e, a) \
-    do { if ((const void *)(e) != (const void *)(a)) UnityFail("Ptr mismatch", __LINE__); } while (0)
+#define TEST_ASSERT(condition) \
+    do { \
+        if (!(condition)) { \
+            UnityFail("FALSE: " #condition, __LINE__); \
+        } \
+    } while (0)
 
-#define TEST_ASSERT_EQUAL_INT(e, a) \
-    UnityAssertEqualInt((long long)(e), (long long)(a), NULL, __LINE__)
-#define TEST_ASSERT_EQUAL_INT_MESSAGE(e, a, m) \
-    UnityAssertEqualInt((long long)(e), (long long)(a), (m), __LINE__)
-#define TEST_ASSERT_EQUAL_UINT(e, a) \
-    UnityAssertEqualUInt((unsigned long long)(e), (unsigned long long)(a), NULL, __LINE__)
-#define TEST_ASSERT_EQUAL_SIZE_T(e, a) \
-    UnityAssertEqualUInt((unsigned long long)(e), (unsigned long long)(a), NULL, __LINE__)
-#define TEST_ASSERT_EQUAL_UINT64(e, a) \
-    UnityAssertEqualUInt((unsigned long long)(e), (unsigned long long)(a), NULL, __LINE__)
+#define TEST_ASSERT_TRUE(condition)  TEST_ASSERT(condition)
 
-#define TEST_ASSERT_GREATER_THAN(t, a) \
-    do { if (!((a) > (t)))  UnityFail("Expected > " #t, __LINE__); } while (0)
-#define TEST_ASSERT_GREATER_OR_EQUAL(t, a) \
-    do { if (!((a) >= (t))) UnityFail("Expected >= " #t, __LINE__); } while (0)
-#define TEST_ASSERT_LESS_THAN(t, a) \
-    do { if (!((a) < (t)))  UnityFail("Expected < " #t, __LINE__); } while (0)
-#define TEST_ASSERT_LESS_OR_EQUAL(t, a) \
-    do { if (!((a) <= (t))) UnityFail("Expected <= " #t, __LINE__); } while (0)
+#define TEST_ASSERT_FALSE(condition) \
+    do { \
+        if (condition) { \
+            UnityFail("TRUE: " #condition, __LINE__); \
+        } \
+    } while (0)
 
-#define TEST_ASSERT_EQUAL_STRING(e, a) \
-    UnityAssertEqualString((e), (a), NULL, __LINE__)
-#define TEST_ASSERT_FLOAT_WITHIN(d, e, a) \
-    UnityAssertFloatWithin((float)(d), (float)(e), (float)(a), NULL, __LINE__)
-#define TEST_ASSERT_FLOAT_WITHIN_MESSAGE(d, e, a, m) \
-    UnityAssertFloatWithin((float)(d), (float)(e), (float)(a), (m), __LINE__)
-#define TEST_ASSERT_FLOAT_IS_FINITE(v) \
-    do { if (!isfinite((v))) UnityFail("Expected finite: " #v, __LINE__); } while (0)
-#define TEST_ASSERT_EQUAL_FLOAT_ARRAY(e, a, n, d) \
-    UnityAssertEqualFloatArray((e), (a), (n), (float)(d), __LINE__)
+#define TEST_ASSERT_MESSAGE(condition, message) \
+    do { \
+        if (!(condition)) { \
+            UnityFail((message), __LINE__); \
+        } \
+    } while (0)
+
+#define TEST_ASSERT_NULL(pointer) \
+    do { \
+        if ((pointer) != NULL) { \
+            UnityFail("Expected NULL: " #pointer, __LINE__); \
+        } \
+    } while (0)
+
+#define TEST_ASSERT_NOT_NULL(pointer) \
+    do { \
+        if ((pointer) == NULL) { \
+            UnityFail("Expected non-NULL: " #pointer, __LINE__); \
+        } \
+    } while (0)
+
+#define TEST_ASSERT_EQUAL_PTR(expected, actual) \
+    do { \
+        if ((const void *)(expected) != (const void *)(actual)) { \
+            UnityFail("Pointer mismatch: " #expected " != " #actual, __LINE__); \
+        } \
+    } while (0)
+
+#define TEST_ASSERT_EQUAL_INT(expected, actual) \
+    UnityAssertEqualInt((long long)(expected), (long long)(actual), NULL, __LINE__)
+
+#define TEST_ASSERT_EQUAL_INT_MESSAGE(expected, actual, message) \
+    UnityAssertEqualInt((long long)(expected), (long long)(actual), (message), __LINE__)
+
+#define TEST_ASSERT_EQUAL_UINT(expected, actual) \
+    UnityAssertEqualUInt((unsigned long long)(expected), \
+                         (unsigned long long)(actual), NULL, __LINE__)
+
+#define TEST_ASSERT_EQUAL_SIZE_T(expected, actual) \
+    UnityAssertEqualUInt((unsigned long long)(expected), \
+                         (unsigned long long)(actual), NULL, __LINE__)
+
+#define TEST_ASSERT_EQUAL_UINT64(expected, actual) \
+    UnityAssertEqualUInt((unsigned long long)(expected), \
+                         (unsigned long long)(actual), NULL, __LINE__)
+
+#define TEST_ASSERT_GREATER_THAN(threshold, actual) \
+    do { \
+        if (!((actual) > (threshold))) { \
+            UnityFail("Expected > " #threshold, __LINE__); \
+        } \
+    } while (0)
+
+#define TEST_ASSERT_GREATER_OR_EQUAL(threshold, actual) \
+    do { \
+        if (!((actual) >= (threshold))) { \
+            UnityFail("Expected >= " #threshold, __LINE__); \
+        } \
+    } while (0)
+
+#define TEST_ASSERT_LESS_THAN(threshold, actual) \
+    do { \
+        if (!((actual) < (threshold))) { \
+            UnityFail("Expected < " #threshold, __LINE__); \
+        } \
+    } while (0)
+
+#define TEST_ASSERT_LESS_OR_EQUAL(threshold, actual) \
+    do { \
+        if (!((actual) <= (threshold))) { \
+            UnityFail("Expected <= " #threshold, __LINE__); \
+        } \
+    } while (0)
+
+#define TEST_ASSERT_EQUAL_STRING(expected, actual) \
+    UnityAssertEqualString((expected), (actual), NULL, __LINE__)
+
+#define TEST_ASSERT_FLOAT_WITHIN(delta, expected, actual) \
+    UnityAssertFloatWithin((float)(delta), (float)(expected), (float)(actual), NULL, __LINE__)
+
+#define TEST_ASSERT_FLOAT_WITHIN_MESSAGE(delta, expected, actual, message) \
+    UnityAssertFloatWithin((float)(delta), (float)(expected), (float)(actual), \
+                           (message), __LINE__)
+
+#define TEST_ASSERT_FLOAT_IS_FINITE(value) \
+    do { \
+        if (!isfinite((value))) { \
+            UnityFail("Expected finite: " #value, __LINE__); \
+        } \
+    } while (0)
+
+#define TEST_ASSERT_EQUAL_FLOAT_ARRAY(expected, actual, count, delta) \
+    UnityAssertEqualFloatArray((expected), (actual), (count), (float)(delta), __LINE__)
 
 #endif /* UNITY_H */

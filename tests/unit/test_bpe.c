@@ -1,104 +1,143 @@
 #include "unity.h"
 #include "bpe.h"
+#include "test_helpers.h"
 #include "utils.h"
 
-static const char *TOK_FILE    = "build/test_bpe_tok.bin";
-static const char *MERGES_FILE = "build/test_bpe_merges.txt";
+/* UTF-8 encoding of U+0120 ('Ġ'), OpenAI GPT-2's printable surrogate for ASCII space 0x20. */
+#define GPT2_SPACE_UTF8 "\xC4\xA0"
+
+enum {
+    BPE_EXTRA_TOKEN_COUNT = 5,
+    BPE_TOK_HE_ID         = 256,
+    BPE_TOK_LL_ID         = 257,
+    BPE_TOK_HELL_ID       = 258,
+    BPE_TOK_SPACE_WORLD   = 259,
+    BPE_TOK_EOT_ID        = 260,
+    BPE_OUTPUT_CAPACITY   = 32,
+    BPE_SHORT_CAPACITY    = 8,
+    DECODED_BUFFER_SIZE   = 64,
+    LONG_COMMENT_PAD_LEN  = 4600
+};
+
+static const char *BPE_TOK_PATH    = "build/test_bpe_tok.bin";
+static const char *BPE_MERGES_PATH = "build/test_bpe_merges.txt";
 
 void setUp(void) {
-    FILE *fp = FOPEN_CHECK(TOK_FILE, "wb");
-    uint32_t hdr[LLM_HEADER_INTS] = {0};
-    hdr[HDR_MAGIC]          = LLMC_TOKENIZER_MAGIC;
-    hdr[HDR_VERSION]        = LLMC_TOKENIZER_VERSION_V2;
-    hdr[HDR_TOK_VOCAB_SIZE] = 261;
-    hdr[HDR_TOK_EOT_TOKEN]  = 260;
-    FWRITE_CHECK(hdr, sizeof(uint32_t), LLM_HEADER_INTS, fp);
+    test_ensure_build_dir();
+    const char *const extra_pieces[BPE_EXTRA_TOKEN_COUNT] = {
+        "he", "ll", "hell", " world", "<|endoftext|>"
+    };
+    test_write_byte_bpe_tokenizer(BPE_TOK_PATH, extra_pieces,
+                                  BPE_EXTRA_TOKEN_COUNT, BPE_TOK_EOT_ID);
 
-    for (int b = 0; b < 256; b++) {
-        uint8_t pair[2] = {1, (uint8_t)b};
-        FWRITE_CHECK(pair, 1, 2, fp);
-    }
-
-    const char *extras[5] = {"he", "ll", "hell", " world", "<|endoftext|>"};
-    for (int i = 0; i < 5; i++) {
-        uint8_t len = (uint8_t)strlen(extras[i]);
-        FWRITE_CHECK(&len, 1, 1, fp);
-        FWRITE_CHECK(extras[i], 1, len, fp);
-    }
-    fclose(fp);
-
-    FILE *mf = FOPEN_CHECK(MERGES_FILE, "w");
-    fprintf(mf,
-            "#version: 0.2\n"
-            "h e\n"
-            "l l\n"
-            "he ll\n"
-            "\xC4\xA0 w\n"
-            "\xC4\xA0w o\n"
-            "\xC4\xA0wo r\n"
-            "\xC4\xA0wor l\n"
-            "\xC4\xA0worl d\n");
-    fclose(mf);
+    FILE *merges_file = FOPEN_CHECK(BPE_MERGES_PATH, "w");
+    fputs("#version: 0.2\n"
+          "h e\n"
+          "l l\n"
+          "he ll\n"
+          GPT2_SPACE_UTF8 " w\n"
+          GPT2_SPACE_UTF8 "w o\n"
+          GPT2_SPACE_UTF8 "wo r\n"
+          GPT2_SPACE_UTF8 "wor l\n"
+          GPT2_SPACE_UTF8 "worl d\n",
+          merges_file);
+    fclose(merges_file);
 }
 
 void tearDown(void) {
-    remove(TOK_FILE);
-    remove(MERGES_FILE);
+    remove(BPE_TOK_PATH);
+    remove(BPE_MERGES_PATH);
 }
 
-static void test_bpe_exact_merges_and_contractions(void) {
-    Tokenizer  tok;
-    BPEEncoder bpe;
-    TEST_ASSERT_EQUAL_INT(0, tokenizer_init(&tok, TOK_FILE));
-    TEST_ASSERT_EQUAL_INT(0, bpe_init(&bpe, &tok, MERGES_FILE));
-    TEST_ASSERT_EQUAL_INT(1, bpe.has_merges);
+static void test_bpe_exact_merges_and_contraction_roundtrip(void) {
+    Tokenizer  tokenizer = {0};
+    BPEEncoder encoder   = {0};
+    TEST_ASSERT_EQUAL_INT(LLM_STATUS_OK, tokenizer_init(&tokenizer, BPE_TOK_PATH));
+    TEST_ASSERT_EQUAL_INT(LLM_STATUS_OK, bpe_init(&encoder, &tokenizer, BPE_MERGES_PATH));
+    TEST_ASSERT_TRUE(encoder.has_merges);
 
-    int ids[32];
-    TEST_ASSERT_EQUAL_INT(4, bpe_encode(&bpe, "hello world!", ids, 32));
-    TEST_ASSERT_EQUAL_INT(258, ids[0]);
-    TEST_ASSERT_EQUAL_INT('o', ids[1]);
-    TEST_ASSERT_EQUAL_INT(259, ids[2]);
-    TEST_ASSERT_EQUAL_INT('!', ids[3]);
+    int token_ids[BPE_OUTPUT_CAPACITY] = {0};
+    int num_hello = bpe_encode(&encoder, "hello world!", token_ids, BPE_OUTPUT_CAPACITY);
+    TEST_ASSERT_EQUAL_INT(4, num_hello);
+    TEST_ASSERT_EQUAL_INT(BPE_TOK_HELL_ID, token_ids[0]);
+    TEST_ASSERT_EQUAL_INT('o', token_ids[1]);
+    TEST_ASSERT_EQUAL_INT(BPE_TOK_SPACE_WORLD, token_ids[2]);
+    TEST_ASSERT_EQUAL_INT('!', token_ids[3]);
 
-    const char *complex = "it's 42  we're";
-    int n2 = bpe_encode(&bpe, complex, ids, 32);
-    char decoded[64] = {0};
-    for (int i = 0; i < n2; i++) {
-        strcat(decoded, tokenizer_decode(&tok, (uint32_t)ids[i]));
+    const char *contraction_text = "it's 42  we're";
+    int num_tokens = bpe_encode(&encoder, contraction_text, token_ids, BPE_OUTPUT_CAPACITY);
+    char decoded[DECODED_BUFFER_SIZE] = {0};
+    size_t used = 0;
+    for (int idx = 0; idx < num_tokens; idx++) {
+        const char *piece = tokenizer_decode(&tokenizer, (uint32_t)token_ids[idx]);
+        TEST_ASSERT_NOT_NULL(piece);
+        int written = snprintf(decoded + used, sizeof(decoded) - used, "%s", piece);
+        TEST_ASSERT_GREATER_OR_EQUAL(0, written);
+        used += (size_t)written;
     }
-    TEST_ASSERT_EQUAL_STRING(complex, decoded);
+    TEST_ASSERT_EQUAL_STRING(contraction_text, decoded);
 
-    bpe_free(&bpe);
-    tokenizer_free(&tok);
+    bpe_free(&encoder);
+    tokenizer_free(&tokenizer);
 }
 
-static void test_bpe_hash_mode_without_merges_and_errors(void) {
-    Tokenizer  tok;
-    BPEEncoder bpe;
-    BPEEncoder bad_bpe;
+static void test_bpe_ignores_long_comment_line_without_spurious_merge_split(void) {
+    FILE *merges_file = FOPEN_CHECK(BPE_MERGES_PATH, "w");
+    fputc('#', merges_file);
+    for (int pos = 0; pos < LONG_COMMENT_PAD_LEN; pos++) {
+        fputc('c', merges_file);
+    }
+    fputs(" l l\n"
+          "h e\n",
+          merges_file);
+    fclose(merges_file);
 
-    TEST_ASSERT_EQUAL_INT(0, tokenizer_init(&tok, TOK_FILE));
-    TEST_ASSERT_EQUAL_INT(0, bpe_init(&bpe, &tok, NULL));
-    TEST_ASSERT_EQUAL_INT(0, bpe.has_merges);
+    Tokenizer  tokenizer = {0};
+    BPEEncoder encoder   = {0};
+    TEST_ASSERT_EQUAL_INT(LLM_STATUS_OK, tokenizer_init(&tokenizer, BPE_TOK_PATH));
+    TEST_ASSERT_EQUAL_INT(LLM_STATUS_OK, bpe_init(&encoder, &tokenizer, BPE_MERGES_PATH));
+    TEST_ASSERT_EQUAL_SIZE_T(1U, encoder.num_merges);
 
-    int ids[16];
-    TEST_ASSERT_EQUAL_INT(3, bpe_encode(&bpe, "hello!", ids, 16));
-    TEST_ASSERT_EQUAL_INT(258, ids[0]);
-    TEST_ASSERT_EQUAL_INT('o', ids[1]);
-    TEST_ASSERT_EQUAL_INT('!', ids[2]);
-    bpe_free(&bpe);
+    int token_ids[BPE_SHORT_CAPACITY] = {0};
+    int count = bpe_encode(&encoder, "hell", token_ids, BPE_SHORT_CAPACITY);
+    TEST_ASSERT_EQUAL_INT(3, count);
+    TEST_ASSERT_EQUAL_INT(BPE_TOK_HE_ID, token_ids[0]);
+    TEST_ASSERT_EQUAL_INT('l', token_ids[1]);
+    TEST_ASSERT_EQUAL_INT('l', token_ids[2]);
 
-    TEST_ASSERT_EQUAL_INT(-1, bpe_init(NULL, &tok, NULL));
-    TEST_ASSERT_EQUAL_INT(-1, bpe_init(&bad_bpe, &tok, "build/no_merges.txt"));
-    TEST_ASSERT_EQUAL_INT(0,  bpe_encode(NULL, "hi", ids, 8));
+    bpe_free(&encoder);
+    tokenizer_free(&tokenizer);
+}
+
+static void test_bpe_hash_longest_match_without_merges_and_error_guards(void) {
+    Tokenizer  tokenizer   = {0};
+    BPEEncoder encoder     = {0};
+    BPEEncoder bad_encoder = {0};
+
+    TEST_ASSERT_EQUAL_INT(LLM_STATUS_OK, tokenizer_init(&tokenizer, BPE_TOK_PATH));
+    TEST_ASSERT_EQUAL_INT(LLM_STATUS_OK, bpe_init(&encoder, &tokenizer, NULL));
+    TEST_ASSERT_FALSE(encoder.has_merges);
+
+    int token_ids[BPE_SHORT_CAPACITY] = {0};
+    TEST_ASSERT_EQUAL_INT(3, bpe_encode(&encoder, "hello!", token_ids, BPE_SHORT_CAPACITY));
+    TEST_ASSERT_EQUAL_INT(BPE_TOK_HELL_ID, token_ids[0]);
+    TEST_ASSERT_EQUAL_INT('o', token_ids[1]);
+    TEST_ASSERT_EQUAL_INT('!', token_ids[2]);
+    bpe_free(&encoder);
+
+    TEST_ASSERT_EQUAL_INT(LLM_STATUS_ERROR, bpe_init(NULL, &tokenizer, NULL));
+    TEST_ASSERT_EQUAL_INT(LLM_STATUS_ERROR,
+                          bpe_init(&bad_encoder, &tokenizer, "build/no_merges.txt"));
+    TEST_ASSERT_EQUAL_INT(0, bpe_encode(NULL, "hi", token_ids, BPE_SHORT_CAPACITY));
 
     bpe_free(NULL);
-    tokenizer_free(&tok);
+    tokenizer_free(&tokenizer);
 }
 
 int main(void) {
     UNITY_BEGIN();
-    RUN_TEST(test_bpe_exact_merges_and_contractions);
-    RUN_TEST(test_bpe_hash_mode_without_merges_and_errors);
+    RUN_TEST(test_bpe_exact_merges_and_contraction_roundtrip);
+    RUN_TEST(test_bpe_ignores_long_comment_line_without_spurious_merge_split);
+    RUN_TEST(test_bpe_hash_longest_match_without_merges_and_error_guards);
     return UNITY_END();
 }

@@ -5,98 +5,115 @@
 #include "config.h"
 #include "constants.h"
 
+/* Destination slot within a tensor pointer table populated by tensor_alloc_arena(). */
+typedef float **TensorSlot;
+
 /*
  * All 16 GPT-2 parameter tensors in exact karpathy/llm.c v3 binary order.
- * Backed by one contiguous zero-initialized float arena.
+ * Do NOT reorder fields: disk serialization reads/writes this contiguous arena directly.
  */
 typedef struct {
-    float *wte;      /* (Vp, C)         Token embeddings (tied to LM head) */
-    float *wpe;      /* (maxT, C)       Learned position embeddings        */
-    float *ln1w;     /* (L, C)          Pre-attention LayerNorm weights    */
-    float *ln1b;     /* (L, C)          Pre-attention LayerNorm biases     */
-    float *qkvw;     /* (L, 3*C, C)     QKV projection weights             */
-    float *qkvb;     /* (L, 3*C)        QKV projection biases              */
-    float *attprojw; /* (L, C, C)       Attention output weights           */
-    float *attprojb; /* (L, C)          Attention output biases            */
-    float *ln2w;     /* (L, C)          Pre-MLP LayerNorm weights          */
-    float *ln2b;     /* (L, C)          Pre-MLP LayerNorm biases           */
-    float *fcw;      /* (L, 4*C, C)     MLP up-projection weights          */
-    float *fcb;      /* (L, 4*C)        MLP up-projection biases           */
-    float *fcprojw;  /* (L, C, 4*C)     MLP down-projection weights        */
-    float *fcprojb;  /* (L, C)          MLP down-projection biases         */
-    float *lnfw;     /* (C)             Final LayerNorm weights            */
-    float *lnfb;     /* (C)             Final LayerNorm biases             */
+    float *token_embedding;    /* (Vp, C)     Token embeddings (tied to LM head) */
+    float *position_embedding; /* (maxT, C)   Learned position embeddings        */
+    float *attn_norm_weight;   /* (L, C)      Pre-attention LayerNorm weights    */
+    float *attn_norm_bias;     /* (L, C)      Pre-attention LayerNorm biases     */
+    float *qkv_weight;         /* (L, 3*C, C) Interleaved Q|K|V weights          */
+    float *qkv_bias;           /* (L, 3*C)    Interleaved Q|K|V biases           */
+    float *attn_proj_weight;   /* (L, C, C)   Attention output weights           */
+    float *attn_proj_bias;     /* (L, C)      Attention output biases            */
+    float *mlp_norm_weight;    /* (L, C)      Pre-MLP LayerNorm weights          */
+    float *mlp_norm_bias;      /* (L, C)      Pre-MLP LayerNorm biases           */
+    float *mlp_up_weight;      /* (L, 4*C, C) MLP up-projection weights          */
+    float *mlp_up_bias;        /* (L, 4*C)    MLP up-projection biases           */
+    float *mlp_down_weight;    /* (L, C, 4*C) MLP down-projection weights        */
+    float *mlp_down_bias;      /* (L, C)      MLP down-projection biases         */
+    float *final_norm_weight;  /* (C)         Final LayerNorm weights            */
+    float *final_norm_bias;    /* (C)         Final LayerNorm biases             */
 } ParameterTensors;
 
-#define NUM_ACTIVATION_TENSORS 22
+#define LLM_NUM_ACTIVATION_TENSORS 22
 
 /*
  * Forward activations cached for backpropagation (one contiguous float arena).
- * `preatt` is reused across layers (backward only needs `att`), and softmax
- * probabilities are fused into cross-entropy rather than stored as (B, T, Vp).
+ * `attn_scores` is reused across layers (backward only reads `attn_weights`), and
+ * softmax probabilities are fused into cross-entropy rather than stored as (B, T, Vp).
  */
 typedef struct {
-    float *encoded;   /* (B, T, C)          Token + position embeddings     */
-    float *ln1;       /* (L, B, T, C)       LayerNorm 1 output              */
-    float *ln1_mean;  /* (L, B, T)          LayerNorm 1 mean                */
-    float *ln1_rstd;  /* (L, B, T)          LayerNorm 1 inv-std             */
-    float *qkv;       /* (L, B, T, 3*C)     Projected Q, K, V               */
-    float *atty;      /* (L, B, T, C)       Attention output                */
-    float *preatt;    /* (B, NH, T, T)      Per-layer pre-softmax scratch   */
-    float *att;       /* (L, B, NH, T, T)   Attention probabilities         */
-    float *attproj;   /* (L, B, T, C)       Attention projection            */
-    float *residual2; /* (L, B, T, C)       Residual after attention        */
-    float *ln2;       /* (L, B, T, C)       LayerNorm 2 output              */
-    float *ln2_mean;  /* (L, B, T)          LayerNorm 2 mean                */
-    float *ln2_rstd;  /* (L, B, T)          LayerNorm 2 inv-std             */
-    float *fch;       /* (L, B, T, 4*C)     MLP hidden pre-GELU             */
-    float *fch_gelu;  /* (L, B, T, 4*C)     MLP hidden post-GELU            */
-    float *fcproj;    /* (L, B, T, C)       MLP down-projection             */
-    float *residual3; /* (L, B, T, C)       Residual after MLP              */
-    float *lnf;       /* (B, T, C)          Final LayerNorm output          */
-    float *lnf_mean;  /* (B, T)             Final LayerNorm mean            */
-    float *lnf_rstd;  /* (B, T)             Final LayerNorm inv-std         */
-    float *logits;    /* (B, T, Vp)         Vocabulary logits               */
-    float *losses;    /* (B, T)             Per-token cross-entropy loss    */
+    float *encoded;            /* (B, T, C)        Token + position embeddings   */
+    float *attn_norm;          /* (L, B, T, C)     Pre-attention LayerNorm       */
+    float *attn_norm_mean;     /* (L, B, T)        Pre-attention LayerNorm mean  */
+    float *attn_norm_inv_std;  /* (L, B, T)        Pre-attention LayerNorm 1/std */
+    float *qkv;                /* (L, B, T, 3*C)   Projected Q, K, V             */
+    float *attn_output;        /* (L, B, T, C)     Causal attention output       */
+    float *attn_scores;        /* (B, NH, T, T)    Per-layer pre-softmax scratch */
+    float *attn_weights;       /* (L, B, NH, T, T) Causal attention weights      */
+    float *attn_proj;          /* (L, B, T, C)     Attention output projection   */
+    float *post_attn_residual; /* (L, B, T, C)     Residual stream after attn    */
+    float *mlp_norm;           /* (L, B, T, C)     Pre-MLP LayerNorm             */
+    float *mlp_norm_mean;      /* (L, B, T)        Pre-MLP LayerNorm mean        */
+    float *mlp_norm_inv_std;   /* (L, B, T)        Pre-MLP LayerNorm 1/std       */
+    float *mlp_hidden;         /* (L, B, T, 4*C)   MLP hidden pre-GELU           */
+    float *mlp_activated;      /* (L, B, T, 4*C)   MLP hidden post-GELU          */
+    float *mlp_proj;           /* (L, B, T, C)     MLP down-projection           */
+    float *post_mlp_residual;  /* (L, B, T, C)     Residual stream after MLP     */
+    float *final_norm;         /* (B, T, C)        Final LayerNorm output        */
+    float *final_norm_mean;    /* (B, T)           Final LayerNorm mean          */
+    float *final_norm_inv_std; /* (B, T)           Final LayerNorm 1/std         */
+    float *logits;             /* (B, T, Vp)       Vocabulary logits             */
+    float *losses;             /* (B, T)           Per-token cross-entropy loss  */
 } ActivationTensors;
 
-#define NUM_GRAD_ACT_TENSORS 16
+#define LLM_NUM_BLOCK_GRAD_TENSORS 10
+#define LLM_NUM_GRAD_ACT_TENSORS   16
 
 /*
  * Backward activation-gradient scratch arena.
- * The first 10 fields (dresidual_in .. dfcproj) are contiguous so each
- * transformer block can zero them with a single memset().
+ * The first LLM_NUM_BLOCK_GRAD_TENSORS fields are contiguous per-block scratch
+ * zeroed at each transformer block via tensor_block_grad_scratch_floats().
  */
 typedef struct {
-    /* Per-layer scratch (cleared once per block) */
-    float *dresidual_in;  /* (B, T, C)       */
-    float *dresidual2;    /* (B, T, C)       */
-    float *dln1;          /* (B, T, C)       */
-    float *dqkv;          /* (B, T, 3*C)     */
-    float *datty;         /* (B, T, C)       */
-    float *dattproj;      /* (B, T, C)       */
-    float *dln2;          /* (B, T, C)       */
-    float *dfch;          /* (B, T, 4*C)     */
-    float *dfch_gelu;     /* (B, T, 4*C)     */
-    float *dfcproj;       /* (B, T, C)       */
-    /* Cross-layer & output head scratch */
-    float *dresidual3;    /* (B, T, C)       */
-    float *dpreatt;       /* (B, NH, T, T)   */
-    float *datt;          /* (B, NH, T, T)   */
-    float *dlnf;          /* (B, T, C)       */
-    float *dlogits;       /* (B, T, Vp)      */
-    float *dlosses;       /* (B, T)          */
+    /* Per-block contiguous scratch (cleared once per transformer block) */
+    float *grad_residual_input;     /* (B, T, C)     */
+    float *grad_post_attn_residual; /* (B, T, C)     */
+    float *grad_attn_norm;          /* (B, T, C)     */
+    float *grad_qkv;                /* (B, T, 3*C)   */
+    float *grad_attn_output;        /* (B, T, C)     */
+    float *grad_attn_proj;          /* (B, T, C)     */
+    float *grad_mlp_norm;           /* (B, T, C)     */
+    float *grad_mlp_hidden;         /* (B, T, 4*C)   */
+    float *grad_mlp_activated;      /* (B, T, 4*C)   */
+    float *grad_mlp_proj;           /* (B, T, C)     */
+    /* Cross-block & output-head scratch */
+    float *grad_post_mlp_residual;  /* (B, T, C)     */
+    float *grad_attn_scores;        /* (B, NH, T, T) */
+    float *grad_attn_weights;       /* (B, NH, T, T) */
+    float *grad_final_norm;         /* (B, T, C)     */
+    float *grad_logits;             /* (B, T, Vp)    */
+    float *grad_losses;             /* (B, T)        */
 } GradActivationTensors;
 
-float *tensor_alloc_arena(float **const *dst_ptrs, const size_t *sizes,
-                          int count, size_t *out_total);
-size_t tensor_fill_param_sizes(size_t param_sizes[NUM_PARAMETER_TENSORS], GPT2Config config);
+_Static_assert(sizeof(ParameterTensors) == LLM_NUM_PARAMETER_TENSORS * sizeof(float *),
+               "ParameterTensors field count must match LLM_NUM_PARAMETER_TENSORS");
+_Static_assert(sizeof(ActivationTensors) == LLM_NUM_ACTIVATION_TENSORS * sizeof(float *),
+               "ActivationTensors field count must match LLM_NUM_ACTIVATION_TENSORS");
+_Static_assert(sizeof(GradActivationTensors) == LLM_NUM_GRAD_ACT_TENSORS * sizeof(float *),
+               "GradActivationTensors field count must match LLM_NUM_GRAD_ACT_TENSORS");
+_Static_assert(offsetof(GradActivationTensors, grad_post_mlp_residual) ==
+                   LLM_NUM_BLOCK_GRAD_TENSORS * sizeof(float *),
+               "GradActivationTensors block scratch prefix must stay contiguous");
+
+float *tensor_alloc_arena(const TensorSlot *slots, const size_t *slice_sizes,
+                          int num_slices, size_t *out_total_floats);
+size_t tensor_fill_param_sizes(size_t param_sizes[LLM_NUM_PARAMETER_TENSORS],
+                               GPT2Config config);
 float *tensor_alloc_params(ParameterTensors *params,
-                           const size_t param_sizes[NUM_PARAMETER_TENSORS]);
-size_t tensor_fill_act_sizes(size_t act_sizes[NUM_ACTIVATION_TENSORS],
-                             GPT2Config config, int B, int T);
-float *tensor_alloc_acts(ActivationTensors *acts, const size_t act_sizes[NUM_ACTIVATION_TENSORS]);
-float *tensor_alloc_grad_acts(GradActivationTensors *gacts, GPT2Config config,
-                              int B, int T, size_t *out_total);
+                           const size_t param_sizes[LLM_NUM_PARAMETER_TENSORS]);
+size_t tensor_fill_act_sizes(size_t act_sizes[LLM_NUM_ACTIVATION_TENSORS],
+                             GPT2Config config, int batch_size, int seq_len);
+float *tensor_alloc_acts(ActivationTensors *acts,
+                         const size_t act_sizes[LLM_NUM_ACTIVATION_TENSORS]);
+size_t tensor_block_grad_scratch_floats(GPT2Config config, int batch_size, int seq_len);
+float *tensor_alloc_grad_acts(GradActivationTensors *act_grads, GPT2Config config,
+                              int batch_size, int seq_len, size_t *out_total_floats);
 
 #endif /* LLM_TENSOR_H */
