@@ -30,10 +30,10 @@ class SafetensorsReader:
     """Read tensors on demand from one or more .safetensors files."""
 
     def __init__(self, paths: List[str]):
-        if not paths:
-            raise ValueError("SafetensorsReader requires at least one file path.")
         self._index: Dict[str, Tuple[str, int, str, Tuple[int, ...], int, int]] = {}
         self._handles: Dict[str, BinaryIO] = {}
+        if not paths:
+            raise ValueError("SafetensorsReader requires at least one file path.")
         for path in paths:
             self._register_file(path)
 

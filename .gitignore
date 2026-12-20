@@ -3,6 +3,9 @@ llm
 *.o
 *.tmp
 *.part
+*.profraw
+*.profdata
+*.dSYM/
 __pycache__/
 *.pyc
 checkpoints/*.ckpt
@@ -12,3 +15,5 @@ models/
 data/sample_byte/
 data/prepared/
 .DS_Store
+.vscode/
+.idea/

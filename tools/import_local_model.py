@@ -107,9 +107,9 @@ def import_local_model(
 
     # Case 2: Safetensors (zero dependencies) vs Case 3: PyTorch checkpoint
     if _has_safetensors(input_path):
-        reader = SafetensorsReader.from_path(input_path)
         print(f"[CONV]  Converting local safetensors -> {model_bin} ...")
-        write_llmc_model(model_bin, config, reader.get_gpt2_f32, transpose_conv1d=transpose_conv1d)
+        with SafetensorsReader.from_path(input_path) as reader:
+            write_llmc_model(model_bin, config, reader.get_gpt2_f32, transpose_conv1d=transpose_conv1d)
     else:
         pt_path = input_path
         if os.path.isdir(input_path):

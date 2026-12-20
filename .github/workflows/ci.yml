@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & test (multi-threaded)
+        run: make CC=${{ matrix.cc }} test
+      - name: Build & test (pure single-threaded C11)
+        run: |
+          make clean
+          make CC=${{ matrix.cc }} USE_ACCELERATE=0 USE_THREADS=0 test-c test-parity
+      - name: Run AddressSanitizer + UndefinedBehaviorSanitizer
+        run: make CC=${{ matrix.cc }} sanitize
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & test (Accelerate BLAS + pthreads)
+        run: make test
+      - name: Build & test (pure single-threaded C11)
+        run: |
+          make clean
+          make USE_ACCELERATE=0 USE_THREADS=0 test-c test-parity
+      - name: Run UBSan + GuardEdges sanitizers
+        run: make sanitize

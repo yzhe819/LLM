@@ -6,7 +6,7 @@
 #include "constants.h"
 
 /*
- * Configuration Structs & Config File Loader (llm.conf)
+ * Configuration Structs & Config File Loader (configs/default.conf)
  */
 
 typedef struct {
@@ -83,7 +83,7 @@ void config_init_defaults(GPT2Config *model, TrainConfig *train,
                           SampleConfig *sample, PathConfig *paths);
 
 /*
- * Load key=value settings from a text config file (e.g. llm.conf).
+ * Load key=value settings from a text config file (e.g. configs/default.conf).
  * Supports `#` comments and blank lines. Returns 0 on success, -1 on error.
  */
 int config_load_file(const char *filepath, GPT2Config *model, TrainConfig *train,

@@ -1,0 +1,10 @@
+Language: C
+BasedOnStyle: LLVM
+Standard: c11
+IndentWidth: 4
+ColumnLimit: 100
+BreakBeforeBraces: Attach
+PointerAlignment: Right
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: false
+SortIncludes: false

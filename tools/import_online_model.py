@@ -14,7 +14,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from bpe_tokenizer import export_tokenizer_if_present
 from constants import (
@@ -116,7 +116,7 @@ def import_from_huggingface(
     # Weights (single or sharded safetensors)
     single_st = os.path.join(raw_dir, SAFETENSORS_SINGLE_FILE)
     if download_file(f"{base_url}/{SAFETENSORS_SINGLE_FILE}", single_st, token=token, optional=True):
-        reader = SafetensorsReader.from_path(single_st)
+        reader_path = single_st
     else:
         index_path = os.path.join(raw_dir, SAFETENSORS_INDEX_FILE)
         if not download_file(f"{base_url}/{SAFETENSORS_INDEX_FILE}", index_path, token=token, optional=True):
@@ -124,21 +124,28 @@ def import_from_huggingface(
                 f"Repository '{resolved_repo}' does not publish safetensors weights. "
                 "Download locally and use tools/import_local_model.py."
             )
+        raw_real = os.path.realpath(raw_dir)
         with open(index_path, "r", encoding="utf-8") as fp:
             shards: List[str] = sorted(set(json.load(fp)["weight_map"].values()))
         for shard in shards:
-            download_file(f"{base_url}/{shard}", os.path.join(raw_dir, shard), token=token)
-        reader = SafetensorsReader.from_path(index_path)
+            shard_dest = os.path.realpath(os.path.join(raw_real, shard))
+            if os.path.commonpath([raw_real, shard_dest]) != raw_real:
+                raise ValueError(f"Unsafe shard path traversal rejected: '{shard}'")
+            download_file(f"{base_url}/{shard}", shard_dest, token=token)
+        reader_path = index_path
 
     model_bin = os.path.join(out_dir, "model.bin")
     print(f"[CONV]  Converting weights -> {model_bin} ...")
-    write_llmc_model(model_bin, config, reader.get_gpt2_f32)
+    with SafetensorsReader.from_path(reader_path) as reader:
+        write_llmc_model(model_bin, config, reader.get_gpt2_f32)
     print(f"[OK]    Wrote {model_bin} ({os.path.getsize(model_bin) / BYTES_PER_MB:.2f} MB, {config.total_parameters():,} params)")
 
     tok_bin = os.path.join(out_dir, "tokenizer.bin")
     export_tokenizer_if_present(raw_dir, tok_bin)
 
-    print(f'\nReady!\n  ./llm generate --model {model_bin} --tokenizer {tok_bin} --prompt "Hello world"')
+    merges_path = os.path.join(raw_dir, "merges.txt")
+    merges_flag = f" --merges {merges_path}" if os.path.isfile(merges_path) else ""
+    print(f'\nReady!\n  ./llm generate --model {model_bin} --tokenizer {tok_bin}{merges_flag} --prompt "Hello world"')
     print(f"  ./llm train    --model {model_bin} --train-data data/train.bin --steps 50")
 
 

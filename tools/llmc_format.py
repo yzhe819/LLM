@@ -15,7 +15,7 @@ import os
 import struct
 import sys
 from dataclasses import dataclass
-from typing import Callable, Iterable, Optional, Sequence, Tuple
+from typing import BinaryIO, Callable, Iterable, Optional, Sequence, Tuple
 
 from constants import (
     DEFAULT_MAX_SEQ_LEN,
@@ -89,13 +89,19 @@ def _le_f32_bytes_to_array(raw: bytes | bytearray) -> array.array:
 def bytes_to_f32_array(raw: bytes, dtype: str) -> array.array:
     """Convert raw little-endian bytes (F32, BF16, or F16) into an array('f')."""
     if dtype == "F32":
+        if len(raw) % 4 != 0:
+            raise ValueError(f"F32 buffer length {len(raw)} is not a multiple of 4")
         return _le_f32_bytes_to_array(raw)
     if dtype == "BF16":
+        if len(raw) % 2 != 0:
+            raise ValueError(f"BF16 buffer length {len(raw)} is not a multiple of 2")
         out = bytearray(len(raw) * 2)
         out[2::4] = raw[0::2]
         out[3::4] = raw[1::2]
         return _le_f32_bytes_to_array(out)
     if dtype == "F16":
+        if len(raw) % 2 != 0:
+            raise ValueError(f"F16 buffer length {len(raw)} is not a multiple of 2")
         return array.array("f", struct.unpack(f"<{len(raw) // 2}e", raw))
     raise ValueError(f"Unsupported tensor dtype '{dtype}' (supported: F32, BF16, F16)")
 
@@ -136,7 +142,7 @@ def _pack_header(fmt_char: str, *values: int) -> bytes:
     return struct.pack(f"<{HEADER_INTS}{fmt_char}", *header)
 
 
-def _atomic_write(path: str, write_fn: Callable) -> None:
+def _atomic_write(path: str, write_fn: Callable[[BinaryIO], None]) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -226,11 +232,18 @@ def read_llmc_model_header(path: str) -> GPT2Config:
         raise ValueError(f"Bad magic in '{path}': got {h[0]}, expected {LLMC_MODEL_MAGIC}")
     if h[1] not in (LLMC_MODEL_VERSION_V1, LLMC_MODEL_VERSION):
         raise ValueError(f"Unsupported llm.c model version {h[1]} in '{path}'")
-    return GPT2Config(
+    cfg = GPT2Config(
         max_seq_len=h[2], vocab_size=h[3], num_layers=h[4],
         num_heads=h[5], channels=h[6],
         padded_vocab_size=h[7] if h[1] == LLMC_MODEL_VERSION else h[3],
     )
+    if (
+        cfg.max_seq_len <= 0 or cfg.vocab_size <= 0 or cfg.num_layers <= 0
+        or cfg.num_heads <= 0 or cfg.channels <= 0
+        or cfg.channels % cfg.num_heads != 0 or cfg.padded_vocab_size < cfg.vocab_size
+    ):
+        raise ValueError(f"Invalid GPT-2 config header in '{path}': {cfg.summary()}")
+    return cfg
 
 
 def write_llmc_tokenizer(output_path: str, token_bytes: Sequence[bytes], eot_token: int) -> None:

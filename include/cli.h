@@ -25,9 +25,12 @@ typedef struct {
 void cli_set_defaults(CLIOptions *opts);
 
 /* Parse argc/argv into `opts` (loading --config file first if provided). */
-int  cli_parse(int argc, char **argv, CLIOptions *opts);
+int  cli_parse(int argc, const char *const *argv, CLIOptions *opts);
 
 /* Print full usage guide with examples. */
 void cli_print_usage(const char *prog_name);
+
+/* Top-level CLI runner (called by main() and directly by unit tests). */
+int  llm_run(int argc, const char *const *argv);
 
 #endif /* LLM_CLI_H */
