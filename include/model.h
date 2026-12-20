@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "config.h"
+#include "kv_cache.h"
 #include "tensor.h"
 
 /*
@@ -73,6 +74,13 @@ void gpt2_ensure_optimizer_state(GPT2 *model);
  * Returns 0 on success, -1 on invalid model state, dimensions, or out-of-range tokens.
  */
 int  gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int T);
+
+/*
+ * Single-token incremental inference step using a KV cache (O(T) per token).
+ * Feeds `token` at position `pos` (0 <= pos < max_seq_len), updates `cache`,
+ * and returns a pointer to cache->logits (length padded_vocab_size), or NULL on error.
+ */
+const float *gpt2_forward_step(const GPT2 *model, KVCache *cache, int token, int pos);
 
 /* Zero all parameter gradients (call before each backward pass / accumulation). */
 void gpt2_zero_grad(GPT2 *model);

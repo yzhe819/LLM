@@ -129,6 +129,17 @@ typedef enum {
 #define LLM_SIGNAL_EXIT_BASE         128
 #define LLM_RESUME_HINT_EXTRA_STEPS  100
 
+/* Polish 2: Inference, Sampling, BPE & Multi-Threading Constants */
+#define LLM_SAMPLER_FAST_TOPK_LIMIT  64
+#define LLM_ATTN_MAX_THREADS         8
+#define LLM_ATTN_THREAD_MIN_JOBS     2
+#define LLM_ATTN_THREAD_MIN_SEQ      32
+#define LLM_BPE_BYTE_VOCAB           256
+#define LLM_BPE_FNV_OFFSET           14695981039346656037ULL
+#define LLM_BPE_FNV_PRIME            1099511628211ULL
+#define LLM_BPE_MAX_WORD_LEN         512
+#define LLM_BPE_RANK_NONE            INT32_MAX
+
 /* --------------------------------------------------------------------------
  * 5. Default Paths & Hyperparameters (Overridable via llm.conf and CLI)
  * -------------------------------------------------------------------------- */

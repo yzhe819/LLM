@@ -2,6 +2,7 @@
 #include "layers.h"
 #include "utils.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -220,6 +221,96 @@ int gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int 
         model->mean_loss = -1.0f;
     }
     return 0;
+}
+
+const float *gpt2_forward_step(const GPT2 *model, KVCache *cache, int token, int pos) {
+    if (!model || !model->params_memory || !cache || !cache->memory) return NULL;
+
+    int V    = model->config.vocab_size;
+    int Vp   = model->config.padded_vocab_size;
+    int L    = model->config.num_layers;
+    int NH   = model->config.num_heads;
+    int C    = model->config.channels;
+    int maxT = model->config.max_seq_len;
+
+    if (token < 0 || token >= V || pos < 0 || pos >= maxT) return NULL;
+    if (cache->config.num_layers != L || cache->config.channels != C ||
+        cache->config.max_seq_len != maxT) {
+        return NULL;
+    }
+
+    int hs = C / NH;
+    float scale = 1.0f / sqrtf((float)hs);
+    float dummy_mean = 0.0f, dummy_rstd = 0.0f;
+
+    /* 1. Single-token embedding: x = wte[token] + wpe[pos] */
+    const float *wte_tok = model->params.wte + (size_t)token * (size_t)C;
+    const float *wpe_pos = model->params.wpe + (size_t)pos * (size_t)C;
+    for (int c = 0; c < C; c++) {
+        cache->x[c] = wte_tok[c] + wpe_pos[c];
+    }
+
+    /* 2. Transformer blocks with incremental KV cache */
+    for (int l = 0; l < L; l++) {
+        LayerWeights w = slice_layer_weights(model->params, l, (size_t)C);
+        float *k_layer = cache->k_cache + (size_t)l * (size_t)maxT * (size_t)C;
+        float *v_layer = cache->v_cache + (size_t)l * (size_t)maxT * (size_t)C;
+
+        layernorm_forward(cache->ln, &dummy_mean, &dummy_rstd, cache->x, w.ln1w, w.ln1b, 1, 1, C);
+        matmul_forward(cache->qkv, cache->ln, w.qkvw, w.qkvb, 1, 1, C, LLM_QKV_FACTOR * C);
+
+        /* Write new K, V into cache at position `pos` */
+        const float *q_vec = cache->qkv;
+        const float *k_new = cache->qkv + C;
+        const float *v_new = cache->qkv + 2 * C;
+        memcpy(k_layer + (size_t)pos * (size_t)C, k_new, (size_t)C * sizeof(float));
+        memcpy(v_layer + (size_t)pos * (size_t)C, v_new, (size_t)C * sizeof(float));
+
+        /* Multi-head causal attention against cached keys & values [0..pos] */
+        for (int h = 0; h < NH; h++) {
+            const float *qh = q_vec + h * hs;
+            float maxval = -FLT_MAX;
+            for (int t2 = 0; t2 <= pos; t2++) {
+                const float *kh = k_layer + (size_t)t2 * (size_t)C + h * hs;
+                float dot = 0.0f;
+                for (int i = 0; i < hs; i++) dot += qh[i] * kh[i];
+                dot *= scale;
+                cache->att_scores[t2] = dot;
+                if (dot > maxval) maxval = dot;
+            }
+            float expsum = 0.0f;
+            for (int t2 = 0; t2 <= pos; t2++) {
+                float e = expf(cache->att_scores[t2] - maxval);
+                cache->att_scores[t2] = e;
+                expsum += e;
+            }
+            float inv = (expsum > 0.0f) ? (1.0f / expsum) : 0.0f;
+            float *out_h = cache->atty + h * hs;
+            memset(out_h, 0, (size_t)hs * sizeof(float));
+            for (int t2 = 0; t2 <= pos; t2++) {
+                float a = cache->att_scores[t2] * inv;
+                const float *vh = v_layer + (size_t)t2 * (size_t)C + h * hs;
+                for (int i = 0; i < hs; i++) out_h[i] += a * vh[i];
+            }
+        }
+
+        matmul_forward(cache->proj, cache->atty, w.attprojw, w.attprojb, 1, 1, C, C);
+        residual_forward(cache->x, cache->x, cache->proj, (size_t)C);
+
+        layernorm_forward(cache->ln, &dummy_mean, &dummy_rstd, cache->x, w.ln2w, w.ln2b, 1, 1, C);
+        matmul_forward(cache->fch, cache->ln, w.fcw, w.fcb, 1, 1, C, LLM_MLP_EXPANSION * C);
+        gelu_forward(cache->fch_gelu, cache->fch, (size_t)(LLM_MLP_EXPANSION * C));
+        matmul_forward(cache->proj, cache->fch_gelu, w.fcprojw, w.fcprojb, 1, 1, LLM_MLP_EXPANSION * C, C);
+        residual_forward(cache->x, cache->x, cache->proj, (size_t)C);
+    }
+
+    /* 3. Final LayerNorm + tied LM head */
+    layernorm_forward(cache->ln, &dummy_mean, &dummy_rstd, cache->x,
+                      model->params.lnfw, model->params.lnfb, 1, 1, C);
+    matmul_forward(cache->logits, cache->ln, model->params.wte, NULL, 1, 1, C, Vp);
+
+    cache->seq_len = pos + 1;
+    return cache->logits;
 }
 
 void gpt2_zero_grad(GPT2 *model) {

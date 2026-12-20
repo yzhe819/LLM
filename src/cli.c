@@ -53,7 +53,8 @@ void cli_print_usage(const char *prog_name) {
         "Data & Tokenizer Options:\n"
         "  --train-data <file>     Training token shard (.bin)\n"
         "  --val-data <file>       Optional validation token shard (.bin)\n"
-        "  --tokenizer <file>      Optional llm.c tokenizer.bin for decoded sampling\n\n"
+        "  --tokenizer <file>      Optional llm.c tokenizer.bin for decoded sampling\n"
+        "  --merges <file>         Optional HuggingFace merges.txt for exact C BPE encoding\n\n"
         "Training & Safe-Stop Options:\n"
         "  -B, --batch-size <int>  Batch size (default: %d)\n"
         "  -T, --seq-len <int>     Sequence length per step (default: %d)\n"
@@ -155,6 +156,7 @@ int cli_parse(int argc, char **argv, CLIOptions *opts) {
         {"--train-data",    NULL, OPT_STR,   opts->paths.train_data_path,        sizeof(opts->paths.train_data_path)},
         {"--val-data",      NULL, OPT_STR,   opts->paths.val_data_path,          sizeof(opts->paths.val_data_path)},
         {"--tokenizer",     NULL, OPT_STR,   opts->paths.tokenizer_path,         sizeof(opts->paths.tokenizer_path)},
+        {"--merges",        NULL, OPT_STR,   opts->paths.merges_path,            sizeof(opts->paths.merges_path)},
         {"--checkpoint",    NULL, OPT_STR,   opts->paths.checkpoint_path,        sizeof(opts->paths.checkpoint_path)},
         {"--export",        NULL, OPT_STR,   opts->paths.export_path,            sizeof(opts->paths.export_path)},
         {"--stop-file",     NULL, OPT_STR,   opts->paths.stop_file_path,         sizeof(opts->paths.stop_file_path)},

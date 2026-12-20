@@ -2,6 +2,7 @@
 #include "layers.h"
 #include "utils.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* Unit tests covering src/layer_attention.c (causal masking + backward finite-diff) */
@@ -86,9 +87,51 @@ static void test_attention_backward_matches_finite_differences(void) {
     }
 }
 
+static void test_attention_multithreaded_path_forward_and_backward(void) {
+    /* B=2, T=36 (>= LLM_ATTN_THREAD_MIN_SEQ=32), C=16, NH=4 -> exercises pthread pool! */
+    const int B = 2, T = 36, C = 16, NH = 4;
+    size_t inp_n = (size_t)B * T * LLM_QKV_FACTOR * C;
+    size_t out_n = (size_t)B * T * C;
+    size_t att_n = (size_t)B * NH * T * T;
+
+    float *inp     = (float *)MALLOC_CHECK(inp_n * sizeof(float));
+    float *out     = (float *)CALLOC_CHECK(out_n, sizeof(float));
+    float *preatt  = (float *)CALLOC_CHECK(att_n, sizeof(float));
+    float *att     = (float *)CALLOC_CHECK(att_n, sizeof(float));
+    float *dout    = (float *)MALLOC_CHECK(out_n * sizeof(float));
+    float *dinp    = (float *)CALLOC_CHECK(inp_n, sizeof(float));
+    float *dpreatt = (float *)CALLOC_CHECK(att_n, sizeof(float));
+    float *datt    = (float *)CALLOC_CHECK(att_n, sizeof(float));
+
+    uint64_t rng = 54321ULL;
+    for (size_t i = 0; i < inp_n; i++) inp[i]  = llm_rand_normal(&rng) * 0.3f;
+    for (size_t i = 0; i < out_n; i++) dout[i] = llm_rand_normal(&rng) * 0.3f;
+
+    attention_forward(out, preatt, att, inp, B, T, C, NH);
+    attention_backward(dinp, dpreatt, datt, dout, inp, att, B, T, C, NH);
+
+    /* Verify strict causality, softmax row sums == 1, and finite gradients */
+    for (int b = 0; b < B; b++) {
+        for (int h = 0; h < NH; h++) {
+            float sum_last = 0.0f;
+            for (int t2 = 0; t2 < T; t2++) {
+                sum_last += att[(((size_t)b * NH + h) * T + (T - 1)) * T + t2];
+            }
+            TEST_ASSERT_FLOAT_WITHIN(1e-4f, 1.0f, sum_last);
+            /* Position t=0 must strictly mask t2=1..T-1 to 0 */
+            TEST_ASSERT_FLOAT_WITHIN(0.0f, 0.0f, att[(((size_t)b * NH + h) * T + 0) * T + 1]);
+        }
+    }
+    for (size_t i = 0; i < inp_n; i++) TEST_ASSERT_FLOAT_IS_FINITE(dinp[i]);
+
+    free(inp); free(out); free(preatt); free(att);
+    free(dout); free(dinp); free(dpreatt); free(datt);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_attention_forward_is_strictly_causal);
     RUN_TEST(test_attention_backward_matches_finite_differences);
+    RUN_TEST(test_attention_multithreaded_path_forward_and_backward);
     return UNITY_END();
 }

@@ -1,3 +1,4 @@
+#include "bpe.h"
 #include "checkpoint.h"
 #include "cli.h"
 #include "constants.h"
@@ -128,8 +129,15 @@ static int run_generate_mode(const CLIOptions *opts) {
     int prompt_len = 0;
     if (opts->prompt[0]) {
         if (tok.init_ok) {
-            prompt_len = tokenizer_encode_greedy(&tok, opts->prompt, prompt_tokens,
-                                                 LLM_MAX_PROMPT_TOKENS);
+            const char *merges = opts->paths.merges_path[0] ? opts->paths.merges_path : NULL;
+            BPEEncoder bpe;
+            if (bpe_init(&bpe, &tok, merges) == 0) {
+                prompt_len = bpe_encode(&bpe, opts->prompt, prompt_tokens, LLM_MAX_PROMPT_TOKENS);
+                bpe_free(&bpe);
+            } else {
+                prompt_len = tokenizer_encode_greedy(&tok, opts->prompt, prompt_tokens,
+                                                     LLM_MAX_PROMPT_TOKENS);
+            }
         } else {
             fprintf(stderr, "[WARN] --prompt provided without --tokenizer; ignoring prompt.\n");
         }

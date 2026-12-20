@@ -133,6 +133,7 @@ int config_load_file(const char *filepath, GPT2Config *model, TrainConfig *train
         {"train_data",     CFG_STR,   p->train_data_path,    sizeof(p->train_data_path)},
         {"val_data",       CFG_STR,   p->val_data_path,      sizeof(p->val_data_path)},
         {"tokenizer",      CFG_STR,   p->tokenizer_path,     sizeof(p->tokenizer_path)},
+        {"merges",         CFG_STR,   p->merges_path,        sizeof(p->merges_path)},
         {"checkpoint",     CFG_STR,   p->checkpoint_path,    sizeof(p->checkpoint_path)},
         {"export",         CFG_STR,   p->export_path,        sizeof(p->export_path)},
         {"stop_file",      CFG_STR,   p->stop_file_path,     sizeof(p->stop_file_path)}

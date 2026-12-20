@@ -12,6 +12,10 @@ A clean, modular, single-responsibility implementation of GPT-2 training and inf
 - **Import Your Own Model OR Online Pretrained Models (Zero Python Dependencies!)**:
   - Download & import HuggingFace GPT-2 models (`gpt2`, `gpt2-medium`, `gpt2-large`, `gpt2-xl`, `distilgpt2`, or any GPT-2 HF repo / direct `.bin` URL) using only Python 3 standard library.
   - Import your own local `.safetensors`, local HuggingFace directory, PyTorch `.pt`/`.bin` (if `torch` is installed), or existing `llm.c` `.bin` file.
+- **Fast KV-Cached Inference & Multi-Threaded CPU Attention**:
+  - Incremental single-token `KVCache` turns autoregressive generation from $O(T^2)$ full recomputation into $O(T)$ per generated token, with fast top-K selection and zero per-step heap allocations.
+  - Multi-head attention forward/backward runs across CPU cores via POSIX `pthreads` (`USE_THREADS=1` default, or `USE_THREADS=0` for strict single-threaded execution).
+- **Exact Pure-C GPT-2 Byte-Level BPE Encoder**: Pass `--merges models/gpt2/raw/merges.txt` to encode prompts identically to OpenAI GPT-2 BPE in pure C11 (with automatic hash-table fallback when `merges.txt` is omitted).
 - **One File = One Responsibility**: Every neural layer, system component, and utility tool lives in its own short, readable file.
 
 ---
@@ -20,7 +24,7 @@ A clean, modular, single-responsibility implementation of GPT-2 training and inf
 
 ```text
 llm/
-├── Makefile                       # Build targets: make, make pure, make test, make coverage
+├── Makefile                       # Build targets: make, make pure, make test, make sanitize, make coverage
 ├── llm.conf                       # Runtime key=value config file (pass via --config llm.conf)
 ├── include/                       # Public C11 headers (one per module)
 │   ├── constants.h                # Central constants file (all magic numbers, indices & defaults)
@@ -28,11 +32,13 @@ llm/
 │   ├── utils.h                    # Checked I/O, timers, deterministic xorshift64* PRNG
 │   ├── tensor.h                   # Contiguous arena allocators for params/activations/grads
 │   ├── layers.h                   # Forward & backward signatures for all 7 layers
-│   ├── model.h                    # GPT2 lifecycle (init, forward, zero_grad, backward, free)
+│   ├── kv_cache.h                 # Incremental Key/Value cache for O(T) autoregressive decoding
+│   ├── model.h                    # GPT2 lifecycle (init, forward, forward_step, backward, free)
 │   ├── optimizer.h                # AdamW step, gradient norm clipping, warmup + cosine LR
 │   ├── dataloader.h               # Streaming uint16 token shard loader with exact seek
 │   ├── tokenizer.h                # llm.c tokenizer.bin reader & safe UTF-8 decoder
-│   ├── sampler.h                  # Greedy, temperature, top-k & top-p text generation
+│   ├── bpe.h                      # Pure-C hash-table GPT-2 byte-level BPE prompt encoder
+│   ├── sampler.h                  # KV-cached greedy, temperature, top-k & top-p text generation
 │   ├── checkpoint.h               # Atomic .bin (llm.c v3) & .ckpt (resumable) I/O
 │   ├── signal_handler.h           # Graceful Ctrl+C / SIGTERM & stop-file handler
 │   └── cli.h                      # Command-line argument parser
@@ -43,15 +49,17 @@ llm/
 │   ├── layer_embedding.c          # Token + position embedding (forward & backward)
 │   ├── layer_layernorm.c          # Layer normalization (forward & backward)
 │   ├── layer_matmul.c             # Linear projection (Apple Accelerate BLAS or Pure C)
-│   ├── layer_attention.c          # Multi-head causal self-attention (forward & backward)
+│   ├── layer_attention.c          # Multi-head causal self-attention (pthreads + single-thread)
 │   ├── layer_gelu.c               # GELU activation (forward & backward)
 │   ├── layer_residual.c           # Residual skip connection (forward & backward)
 │   ├── layer_loss.c               # Softmax & fused cross-entropy loss
-│   ├── model.c                    # Wires the 7 layers into the GPT-2 transformer
+│   ├── kv_cache.c                 # Contiguous KV cache lifecycle & sliding-window shift
+│   ├── model.c                    # Wires the 7 layers + incremental KV-cached decoding step
 │   ├── optimizer.c                # AdamW update, gradient clipping, cosine LR schedule
 │   ├── dataloader.c               # Batching & resumable dataset cursor
 │   ├── tokenizer.c                # Binary vocabulary loader & decoder
-│   ├── sampler.c                  # Autoregressive sampling loop
+│   ├── bpe.c                      # Exact pure-C GPT-2 byte-level BPE encoder (FNV-1a hash tables)
+│   ├── sampler.c                  # KV-cached autoregressive sampling loop with fast top-K
 │   ├── checkpoint.c               # Atomic save/load/inspect for .bin & .ckpt files
 │   ├── signal_handler.c           # POSIX sigaction() graceful interrupt handler
 │   ├── cli.c                      # Parses train / generate / inspect subcommands
@@ -78,17 +86,21 @@ llm/
 │   ├── test_layer_gelu.c          # Covers src/layer_gelu.c
 │   ├── test_layer_residual.c      # Covers src/layer_residual.c
 │   ├── test_layer_loss.c          # Covers src/layer_loss.c
+│   ├── test_kv_cache.c            # Covers src/kv_cache.c & incremental KV-cache equivalence
 │   ├── test_model.c               # Covers src/model.c (incl. 16-tensor finite-diff grad check)
 │   ├── test_optimizer.c           # Covers src/optimizer.c
 │   ├── test_dataloader.c          # Covers src/dataloader.c
 │   ├── test_tokenizer.c           # Covers src/tokenizer.c
+│   ├── test_bpe.c                 # Covers src/bpe.c (exact GPT-2 BPE merges & fallback)
 │   ├── test_sampler.c             # Covers src/sampler.c
 │   ├── test_checkpoint.c          # Covers src/checkpoint.c
 │   ├── test_signal_handler.c      # Covers src/signal_handler.c
 │   ├── test_cli.c                 # Covers src/cli.c
 │   ├── test_main.c                # Covers src/main.c (train/val/sample/resume/generate/inspect)
 │   ├── test_integration.c         # End-to-end convergence & bit-exact stop/resume equivalence
-│   └── test_tools.py              # Python unittest suite covering all 6 tools/*.py + live SIGINT
+│   ├── parity_check.c             # CLI helper used by the FP64 GPT-2 numerical parity suite
+│   ├── test_tools.py              # Python unittest suite covering all 6 tools/*.py + live SIGINT
+│   └── test_numerical_parity.py   # Independent FP64 OpenAI/HF GPT-2 logits/loss/BPE parity suite
 ├── data/sample.txt                # Bundled sample text for instant offline quickstart
 └── checkpoints/                   # Default directory for resumable training checkpoints
 ```
@@ -100,14 +112,17 @@ llm/
 ```bash
 cd ~/Desktop/llm
 
-# Build with Apple Accelerate BLAS (default on macOS — fast on Apple Silicon!)
+# Build with Apple Accelerate BLAS + pthreads attention (default on macOS):
 make
 
-# Or build strict pure-C reference version (no Accelerate):
-# make pure
+# Or build strict pure-C single-threaded reference version:
+# make pure USE_THREADS=0
 
-# Run all 20 Unity C test suites + Python unittest suite:
+# Run all 22 Unity C test suites + Python unittest + FP64 OpenAI/HF parity suite:
 make test
+
+# Run all 22 Unity C suites under UndefinedBehaviorSanitizer + macOS guard malloc:
+make sanitize
 
 # Run Clang llvm-cov report to inspect per-file & per-function C coverage (100% functions):
 make coverage
@@ -177,6 +192,7 @@ python3 tools/import_online_model.py --hf-model gpt2 --out-dir models/gpt2
 ./llm generate \
     --model models/gpt2/model.bin \
     --tokenizer models/gpt2/tokenizer.bin \
+    --merges models/gpt2/raw/merges.txt \
     --prompt "The meaning of life is" \
     --max-tokens 60 --temperature 0.8 --top-k 40
 ```

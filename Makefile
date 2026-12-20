@@ -5,10 +5,16 @@ LDFLAGS    := -lm
 # Automatically enable Apple Accelerate BLAS on macOS unless USE_ACCELERATE=0
 UNAME_S := $(shell uname -s)
 USE_ACCELERATE ?= $(if $(filter Darwin,$(UNAME_S)),1,0)
+USE_THREADS    ?= 1
 
 ifeq ($(USE_ACCELERATE),1)
     BASE_FLAGS += -DUSE_ACCELERATE
     LDFLAGS    += -framework Accelerate
+endif
+
+ifeq ($(USE_THREADS),1)
+    BASE_FLAGS += -DUSE_THREADS -pthread
+    LDFLAGS    += -pthread
 endif
 
 CFLAGS      := $(BASE_FLAGS) -O3
@@ -21,14 +27,14 @@ SAN_CFLAGS  := $(BASE_FLAGS) -O1 -g -Itests/unity $(SAN_FLAGS) -fno-omit-frame-p
 SAN_LDFLAGS := $(LDFLAGS) $(SAN_FLAGS)
 
 CORE_SRCS := \
-    src/config.c src/utils.c src/tensor.c \
+    src/config.c src/utils.c src/tensor.c src/kv_cache.c src/bpe.c \
     src/layer_embedding.c src/layer_layernorm.c src/layer_matmul.c \
     src/layer_attention.c src/layer_gelu.c src/layer_residual.c src/layer_loss.c \
     src/model.c src/optimizer.c src/dataloader.c src/tokenizer.c \
     src/sampler.c src/checkpoint.c src/signal_handler.c src/cli.c
 
 UNITY_TESTS := \
-    test_config test_utils test_tensor \
+    test_config test_utils test_tensor test_kv_cache test_bpe \
     test_layer_embedding test_layer_layernorm test_layer_matmul \
     test_layer_attention test_layer_gelu test_layer_residual test_layer_loss \
     test_model test_optimizer test_dataloader test_tokenizer \
@@ -43,15 +49,16 @@ MAIN_OBJ     := $(BUILD_DIR)/main.o
 MAIN_LIB_OBJ := $(BUILD_DIR)/main_lib.o
 UNITY_OBJ    := $(BUILD_DIR)/unity.o
 TEST_BINS    := $(addprefix $(TEST_DIR)/,$(UNITY_TESTS)) $(TEST_DIR)/test_main
+PARITY_BIN   := $(TEST_DIR)/parity_check
 TARGET       := llm
 
-.PHONY: all pure test test-c test-py sanitize asan coverage clean
+.PHONY: all pure test test-c test-py test-parity sanitize asan coverage clean
 
 all: $(TARGET)
 
 pure:
 	$(MAKE) clean
-	$(MAKE) USE_ACCELERATE=0 all
+	$(MAKE) USE_ACCELERATE=0 USE_THREADS=0 all
 
 $(BUILD_DIR) $(TEST_DIR) $(COV_DIR) $(SAN_DIR):
 	@mkdir -p $@
@@ -67,7 +74,7 @@ $(UNITY_OBJ): tests/unity/unity.c tests/unity/unity.h | $(BUILD_DIR)
 
 $(TARGET): $(CORE_OBJS) $(MAIN_OBJ)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
-	@echo "Built ./$(TARGET) (USE_ACCELERATE=$(USE_ACCELERATE))"
+	@echo "Built ./$(TARGET) (USE_ACCELERATE=$(USE_ACCELERATE), USE_THREADS=$(USE_THREADS))"
 
 $(TEST_DIR)/test_%: tests/test_%.c $(CORE_OBJS) $(UNITY_OBJ) | $(TEST_DIR)
 	$(CC) $(TEST_CFLAGS) $< $(CORE_OBJS) $(UNITY_OBJ) -o $@ $(LDFLAGS)
@@ -75,17 +82,23 @@ $(TEST_DIR)/test_%: tests/test_%.c $(CORE_OBJS) $(UNITY_OBJ) | $(TEST_DIR)
 $(TEST_DIR)/test_main: tests/test_main.c $(CORE_OBJS) $(MAIN_LIB_OBJ) $(UNITY_OBJ) | $(TEST_DIR)
 	$(CC) $(TEST_CFLAGS) $< $(CORE_OBJS) $(MAIN_LIB_OBJ) $(UNITY_OBJ) -o $@ $(LDFLAGS)
 
+$(PARITY_BIN): tests/parity_check.c $(CORE_OBJS) | $(TEST_DIR)
+	$(CC) $(CFLAGS) $< $(CORE_OBJS) -o $@ $(LDFLAGS)
+
 test-c: $(TEST_BINS)
 	@set -e; \
 	for bin in $(TEST_BINS); do ./$$bin; done; \
-	echo "\nALL 20 C UNITY TEST SUITES PASSED!"
+	echo "\nALL 22 C UNITY TEST SUITES PASSED!"
 
 test-py: $(TARGET)
 	python3 tests/test_tools.py
 
-test: test-c test-py
+test-parity: $(PARITY_BIN)
+	python3 tests/test_numerical_parity.py
 
-# Run all Unity C suites under Sanitizers (UBSan + GuardEdges on macOS, ASan+UBSan on Linux)
+test: test-c test-py test-parity
+
+# Run all 22 Unity C suites under Sanitizers (UBSan + GuardEdges on macOS, ASan+UBSan on Linux)
 sanitize: | $(SAN_DIR)
 	@set -e; \
 	$(CC) $(SAN_CFLAGS) -DLLM_NO_MAIN -c src/main.c -o $(SAN_DIR)/main_lib.o; \
@@ -102,7 +115,7 @@ sanitize: | $(SAN_DIR)
 	done; \
 	$(CC) $(SAN_CFLAGS) tests/test_main.c $$SAN_OBJS $(SAN_DIR)/main_lib.o $(SAN_DIR)/unity.o -o $(SAN_DIR)/test_main $(SAN_LDFLAGS); \
 	$(SAN_ENV) $(SAN_DIR)/test_main > /dev/null; \
-	echo "ALL C UNITY SUITES PASSED UNDER SANITIZERS ($(SAN_FLAGS))!"
+	echo "ALL 22 C UNITY SUITES PASSED UNDER SANITIZERS ($(SAN_FLAGS))!"
 
 asan:
 	$(MAKE) SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" sanitize

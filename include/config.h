@@ -52,6 +52,7 @@ typedef struct {
     char train_data_path[LLM_MAX_PATH_LEN];
     char val_data_path[LLM_MAX_PATH_LEN];
     char tokenizer_path[LLM_MAX_PATH_LEN];
+    char merges_path[LLM_MAX_PATH_LEN];
     char checkpoint_path[LLM_MAX_PATH_LEN];
     char export_path[LLM_MAX_PATH_LEN];
     char stop_file_path[LLM_MAX_PATH_LEN];
