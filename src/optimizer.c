@@ -1,10 +1,7 @@
 #include "optimizer.h"
+#include "utils.h"
 #include <math.h>
 #include <stddef.h>
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
 
 /*
  * AdamW Optimizer, Gradient Norm Clipping, and Cosine LR Schedule.
@@ -38,7 +35,7 @@ float optimizer_get_lr(const TrainConfig *cfg, int step) {
     /* 4. Cosine decay from max_lr down to min_lr */
     float progress = (float)(step - cfg->warmup_steps)
                    / (float)(cfg->max_steps - cfg->warmup_steps);
-    float cosine = 0.5f * (1.0f + cosf((float)M_PI * progress));
+    float cosine = 0.5f * (1.0f + cosf((float)LLM_PI * progress));
     return min_lr + cosine * (max_lr - min_lr);
 }
 
@@ -53,7 +50,7 @@ float optimizer_clip_grad_norm(GPT2 *model, float max_grad_norm) {
     float total_norm = (float)sqrt(norm_sq);
 
     if (max_grad_norm > 0.0f && total_norm > max_grad_norm) {
-        float scale = max_grad_norm / (total_norm + 1e-6f);
+        float scale = max_grad_norm / (total_norm + LLM_GRAD_CLIP_EPS);
         for (size_t i = 0; i < model->num_parameters; i++) {
             model->grads_memory[i] *= scale;
         }

@@ -19,7 +19,7 @@ static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_signal_count   = 0;
 static volatile sig_atomic_t g_last_signal    = 0;
 static int                   g_stopped_by_file = 0;
-static char                  g_stop_file_path[1024] = {0};
+static char                  g_stop_file_path[LLM_MAX_PATH_LEN] = {0};
 
 static void handle_stop_signal(int sig) {
     g_signal_count++;
@@ -36,7 +36,7 @@ static void handle_stop_signal(int sig) {
         const char msg[] = "\n[STOP] Second interrupt received — forcing immediate exit.\n";
         ssize_t ignored = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)ignored;
-        _exit(128 + sig);
+        _exit(LLM_SIGNAL_EXIT_BASE + sig);
     }
 }
 

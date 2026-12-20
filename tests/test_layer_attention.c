@@ -56,7 +56,6 @@ static void test_attention_backward_matches_finite_differences(void) {
     const int B = 2, T = 3, C = 4, NH = 2;
     const int INP_N = B * T * 3 * C;
     const int OUT_N = B * T * C;
-    const int ATT_N = B * NH * T * T;
 
     uint64_t rng = 321ULL;
     float inp[72], dout[24];
@@ -85,7 +84,6 @@ static void test_attention_backward_matches_finite_differences(void) {
         inp[i] = orig;
         TEST_ASSERT_FLOAT_WITHIN(2e-3f, (lp - lm) / (2.0f * eps), dinp[i]);
     }
-    (void)ATT_N;
 }
 
 int main(void) {

@@ -9,13 +9,7 @@
 #include <string.h>
 
 /*
- * Autoregressive Text Sampler
- *
- * Supports:
- *   - Greedy decoding (temperature <= 0)
- *   - Temperature scaling
- *   - Top-K truncation
- *   - Top-P (nucleus) truncation
+ * Autoregressive Text Sampler (greedy, temperature, top-k, top-p)
  */
 
 typedef struct {
@@ -26,29 +20,37 @@ typedef struct {
 static int compare_prob_desc(const void *a, const void *b) {
     const ProbIndex *pa = (const ProbIndex *)a;
     const ProbIndex *pb = (const ProbIndex *)b;
-    if (pa->prob > pb->prob) return -1;
-    if (pa->prob < pb->prob) return 1;
+    if (pa->prob != pb->prob) return (pa->prob > pb->prob) ? -1 : 1;
     return pa->id - pb->id;
+}
+
+static void normalize_probs(ProbIndex *items, int count) {
+    float sum = 0.0f;
+    for (int i = 0; i < count; i++) sum += items[i].prob;
+    float inv = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
+    for (int i = 0; i < count; i++) items[i].prob *= inv;
+}
+
+static void print_token(const Tokenizer *tok, int token_id) {
+    if (tok && tok->init_ok) {
+        tokenizer_safe_print(tokenizer_decode(tok, (uint32_t)token_id));
+    } else {
+        printf("%d ", token_id);
+        fflush(stdout);
+    }
 }
 
 int sampler_sample_token(const float *logits, int vocab_size,
                          const SampleConfig *cfg, uint64_t *rng_state) {
-    /* Greedy argmax when temperature <= 0 */
     if (cfg->temperature <= 0.0f) {
-        int best_id = 0;
-        float best_val = logits[0];
+        int best = 0;
         for (int i = 1; i < vocab_size; i++) {
-            if (logits[i] > best_val) {
-                best_val = logits[i];
-                best_id = i;
-            }
+            if (logits[i] > logits[best]) best = i;
         }
-        return best_id;
+        return best;
     }
 
     float inv_temp = 1.0f / cfg->temperature;
-
-    /* Numerically stable temperature-scaled softmax */
     float maxval = -FLT_MAX;
     for (int i = 0; i < vocab_size; i++) {
         float v = logits[i] * inv_temp;
@@ -56,17 +58,11 @@ int sampler_sample_token(const float *logits, int vocab_size,
     }
 
     ProbIndex *items = (ProbIndex *)MALLOC_CHECK((size_t)vocab_size * sizeof(ProbIndex));
-    float sum = 0.0f;
     for (int i = 0; i < vocab_size; i++) {
-        float p = expf(logits[i] * inv_temp - maxval);
-        items[i].id = i;
-        items[i].prob = p;
-        sum += p;
+        items[i].id   = i;
+        items[i].prob = expf(logits[i] * inv_temp - maxval);
     }
-    float inv_sum = 1.0f / sum;
-    for (int i = 0; i < vocab_size; i++) {
-        items[i].prob *= inv_sum;
-    }
+    normalize_probs(items, vocab_size);
 
     int count = vocab_size;
     int need_sort = (cfg->top_k > 0 && cfg->top_k < vocab_size)
@@ -74,38 +70,21 @@ int sampler_sample_token(const float *logits, int vocab_size,
 
     if (need_sort) {
         qsort(items, (size_t)vocab_size, sizeof(ProbIndex), compare_prob_desc);
+        if (cfg->top_k > 0 && cfg->top_k < count) count = cfg->top_k;
 
-        /* Apply top-k cutoff */
-        if (cfg->top_k > 0 && cfg->top_k < count) {
-            count = cfg->top_k;
-        }
-
-        /* Apply top-p (nucleus) cutoff */
         if (cfg->top_p > 0.0f && cfg->top_p < 1.0f) {
-            float cumulative = 0.0f;
-            int cutoff = count;
+            float cum = 0.0f;
             for (int i = 0; i < count; i++) {
-                cumulative += items[i].prob;
-                if (cumulative >= cfg->top_p) {
-                    cutoff = i + 1;
+                cum += items[i].prob;
+                if (cum >= cfg->top_p) {
+                    count = i + 1;
                     break;
                 }
             }
-            count = cutoff;
         }
-
-        /* Renormalize truncated distribution */
-        float trunc_sum = 0.0f;
-        for (int i = 0; i < count; i++) {
-            trunc_sum += items[i].prob;
-        }
-        float inv_trunc = (trunc_sum > 0.0f) ? (1.0f / trunc_sum) : 1.0f;
-        for (int i = 0; i < count; i++) {
-            items[i].prob *= inv_trunc;
-        }
+        normalize_probs(items, count);
     }
 
-    /* Sample from categorical distribution using inverse CDF */
     float coin = llm_rand_f32(rng_state);
     float cdf = 0.0f;
     int chosen = items[count - 1].id;
@@ -132,24 +111,13 @@ void sampler_generate(GPT2 *model, const Tokenizer *tok,
     int ctx_len = 0;
 
     if (prompt_tokens != NULL && prompt_len > 0) {
-        /* If prompt exceeds max_seq_len, keep the most recent max_seq_len tokens */
         int start = (prompt_len > maxT) ? (prompt_len - maxT) : 0;
         ctx_len = prompt_len - start;
-        for (int i = 0; i < ctx_len; i++) {
-            ctx[i] = prompt_tokens[start + i];
-        }
-        /* Echo prompt tokens */
-        for (int i = 0; i < ctx_len; i++) {
-            if (tok && tok->init_ok) {
-                tokenizer_safe_print(tokenizer_decode(tok, (uint32_t)ctx[i]));
-            } else {
-                printf("%d ", ctx[i]);
-            }
-        }
+        memcpy(ctx, prompt_tokens + start, (size_t)ctx_len * sizeof(int));
+        for (int i = 0; i < ctx_len; i++) print_token(tok, ctx[i]);
     } else {
-        int start_tok = (tok && tok->init_ok && tok->eot_token >= 0 && tok->eot_token < V)
-                      ? tok->eot_token : 0;
-        ctx[0] = start_tok;
+        ctx[0] = (tok && tok->init_ok && tok->eot_token >= 0 && tok->eot_token < V)
+               ? tok->eot_token : 0;
         ctx_len = 1;
     }
 
@@ -160,27 +128,13 @@ void sampler_generate(GPT2 *model, const Tokenizer *tok,
             break;
         }
 
-        /* Run forward pass on current context (B = 1, T = ctx_len) */
         gpt2_forward(model, ctx, NULL, 1, ctx_len);
-
-        /* Extract logits for the final position (ctx_len - 1) */
         const float *last_logits = model->acts.logits + (size_t)(ctx_len - 1) * Vp;
         int next_token = sampler_sample_token(last_logits, V, cfg, &rng);
 
-        /* Stop cleanly on EOT token if tokenizer defines one */
-        if (tok && tok->init_ok && next_token == tok->eot_token) {
-            break;
-        }
+        if (tok && tok->init_ok && next_token == tok->eot_token) break;
+        print_token(tok, next_token);
 
-        /* Print decoded token immediately */
-        if (tok && tok->init_ok) {
-            tokenizer_safe_print(tokenizer_decode(tok, (uint32_t)next_token));
-        } else {
-            printf("%d ", next_token);
-            fflush(stdout);
-        }
-
-        /* Append next_token (with sliding window if context hits max_seq_len) */
         if (ctx_len < maxT) {
             ctx[ctx_len++] = next_token;
         } else {

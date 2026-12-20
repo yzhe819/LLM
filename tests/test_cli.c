@@ -1,18 +1,27 @@
 #include "unity.h"
 #include "cli.h"
+#include "utils.h"
+
+#include <stdio.h>
 
 /* Unit tests covering every function & flag in src/cli.c */
+
+static const char *TMP_CONF = "build/test_cli.conf";
+
+void tearDown(void) {
+    remove(TMP_CONF);
+}
 
 static void test_cli_defaults_and_usage(void) {
     CLIOptions opts;
     cli_set_defaults(&opts);
 
     TEST_ASSERT_EQUAL_INT(MODE_TRAIN, opts.mode);
-    TEST_ASSERT_EQUAL_INT(4,   opts.train_cfg.batch_size);
-    TEST_ASSERT_EQUAL_INT(64,  opts.train_cfg.seq_len);
-    TEST_ASSERT_EQUAL_INT(100, opts.train_cfg.max_steps);
-    TEST_ASSERT_EQUAL_STRING("checkpoints/latest.ckpt", opts.checkpoint_path);
-    TEST_ASSERT_EQUAL_STRING("checkpoints/STOP",        opts.stop_file_path);
+    TEST_ASSERT_EQUAL_INT(LLM_DEFAULT_BATCH_SIZE, opts.train_cfg.batch_size);
+    TEST_ASSERT_EQUAL_INT(LLM_DEFAULT_SEQ_LEN,    opts.train_cfg.seq_len);
+    TEST_ASSERT_EQUAL_INT(LLM_DEFAULT_MAX_STEPS,  opts.train_cfg.max_steps);
+    TEST_ASSERT_EQUAL_STRING(LLM_DEFAULT_CHECKPOINT_PATH, opts.paths.checkpoint_path);
+    TEST_ASSERT_EQUAL_STRING(LLM_DEFAULT_STOP_FILE_PATH,  opts.paths.stop_file_path);
 
     cli_print_usage("llm");
 }
@@ -44,12 +53,16 @@ static void test_cli_parse_all_train_flags(void) {
     TEST_ASSERT_EQUAL_INT(6,   opts.model_cfg.num_heads);
     TEST_ASSERT_EQUAL_INT(192, opts.model_cfg.channels);
     TEST_ASSERT_EQUAL_INT(300, opts.model_cfg.vocab_size);
-    TEST_ASSERT_EQUAL_INT(320, opts.model_cfg.padded_vocab_size); /* auto-padded to mult of 64 */
+    TEST_ASSERT_EQUAL_INT(320, opts.model_cfg.padded_vocab_size);
     TEST_ASSERT_EQUAL_INT(512, opts.model_cfg.max_seq_len);
 
-    TEST_ASSERT_EQUAL_STRING("d/train.bin", opts.train_data_path);
-    TEST_ASSERT_EQUAL_STRING("d/val.bin",   opts.val_data_path);
-    TEST_ASSERT_EQUAL_STRING("d/tok.bin",   opts.tokenizer_path);
+    TEST_ASSERT_EQUAL_STRING("d/train.bin",   opts.paths.train_data_path);
+    TEST_ASSERT_EQUAL_STRING("d/val.bin",     opts.paths.val_data_path);
+    TEST_ASSERT_EQUAL_STRING("d/tok.bin",     opts.paths.tokenizer_path);
+    TEST_ASSERT_EQUAL_STRING("c/run.ckpt",    opts.paths.checkpoint_path);
+    TEST_ASSERT_EQUAL_STRING("c/weights.bin", opts.paths.export_path);
+    TEST_ASSERT_EQUAL_STRING("c/STOP",        opts.paths.stop_file_path);
+
     TEST_ASSERT_EQUAL_INT(8,   opts.train_cfg.batch_size);
     TEST_ASSERT_EQUAL_INT(128, opts.train_cfg.seq_len);
     TEST_ASSERT_EQUAL_INT(500, opts.train_cfg.max_steps);
@@ -62,16 +75,30 @@ static void test_cli_parse_all_train_flags(void) {
     TEST_ASSERT_EQUAL_INT(50,  opts.train_cfg.sample_every);
     TEST_ASSERT_EQUAL_INT(32,  opts.train_cfg.sample_tokens);
     TEST_ASSERT_EQUAL_INT(100, opts.train_cfg.save_every);
-    TEST_ASSERT_EQUAL_STRING("c/run.ckpt",    opts.checkpoint_path);
-    TEST_ASSERT_EQUAL_STRING("c/weights.bin", opts.export_path);
-    TEST_ASSERT_EQUAL_STRING("c/STOP",        opts.stop_file_path);
     TEST_ASSERT_EQUAL_UINT64(777ULL, opts.train_cfg.seed);
+}
+
+static void test_cli_config_file_loaded_and_overridden_by_flags(void) {
+    FILE *fp = FOPEN_CHECK(TMP_CONF, "w");
+    fprintf(fp, "layers = 8\nbatch_size = 16\nlr = 0.005\ncheckpoint = from_conf.ckpt\n");
+    fclose(fp);
+
+    /* CLI flag --batch-size passed BEFORE --config still overrides config file! */
+    char *argv[] = {
+        "llm", "train", "--batch-size", "2", "--config", (char *)TMP_CONF, "--lr", "0.0002"
+    };
+    CLIOptions opts;
+    TEST_ASSERT_EQUAL_INT(0, cli_parse((int)(sizeof(argv)/sizeof(argv[0])), argv, &opts));
+
+    TEST_ASSERT_EQUAL_INT(8, opts.model_cfg.num_layers);          /* from config file */
+    TEST_ASSERT_EQUAL_INT(2, opts.train_cfg.batch_size);          /* overridden by CLI */
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.0002f, opts.train_cfg.learning_rate); /* overridden by CLI */
+    TEST_ASSERT_EQUAL_STRING("from_conf.ckpt", opts.paths.checkpoint_path);
 }
 
 static void test_cli_parse_generate_inspect_help_and_errors(void) {
     CLIOptions opts;
 
-    /* generate mode */
     char *gen_argv[] = {
         "llm", "generate",
         "--model", "m/gpt2.bin", "--resume", "c/r.ckpt",
@@ -80,43 +107,45 @@ static void test_cli_parse_generate_inspect_help_and_errors(void) {
     };
     TEST_ASSERT_EQUAL_INT(0, cli_parse((int)(sizeof(gen_argv)/sizeof(gen_argv[0])), gen_argv, &opts));
     TEST_ASSERT_EQUAL_INT(MODE_GENERATE, opts.mode);
-    TEST_ASSERT_EQUAL_STRING("m/gpt2.bin",  opts.model_path);
-    TEST_ASSERT_EQUAL_STRING("c/r.ckpt",    opts.resume_path);
+    TEST_ASSERT_EQUAL_STRING("m/gpt2.bin",  opts.paths.model_path);
+    TEST_ASSERT_EQUAL_STRING("c/r.ckpt",    opts.paths.resume_path);
     TEST_ASSERT_EQUAL_STRING("Hello world", opts.prompt);
     TEST_ASSERT_EQUAL_INT(64, opts.sample_cfg.max_new_tokens);
     TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.7f, opts.sample_cfg.temperature);
     TEST_ASSERT_EQUAL_INT(20, opts.sample_cfg.top_k);
     TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.9f, opts.sample_cfg.top_p);
 
-    /* inspect mode */
     char *ins_argv[] = {"llm", "inspect", "m/gpt2.bin"};
     TEST_ASSERT_EQUAL_INT(0, cli_parse(3, ins_argv, &opts));
     TEST_ASSERT_EQUAL_INT(MODE_INSPECT, opts.mode);
-    TEST_ASSERT_EQUAL_STRING("m/gpt2.bin", opts.model_path);
+    TEST_ASSERT_EQUAL_STRING("m/gpt2.bin", opts.paths.model_path);
 
-    /* help & empty argc return 1 */
-    char *no_argv[] = {"llm"};
+    char *no_argv[]  = {"llm"};
     char *hlp_argv[] = {"llm", "--help"};
-    char *sub_hlp[] = {"llm", "train", "-h"};
+    char *sub_hlp[]  = {"llm", "train", "-h"};
     TEST_ASSERT_EQUAL_INT(1, cli_parse(1, no_argv, &opts));
     TEST_ASSERT_EQUAL_INT(1, cli_parse(2, hlp_argv, &opts));
     TEST_ASSERT_EQUAL_INT(1, cli_parse(3, sub_hlp, &opts));
 
-    /* Error cases return -1 */
-    char *bad_cmd[]    = {"llm", "unknown_cmd"};
-    char *bad_ins[]    = {"llm", "inspect"};
-    char *bad_flag[]   = {"llm", "train", "--no-such-flag"};
+    char *bad_cmd[]     = {"llm", "unknown_cmd"};
+    char *bad_ins[]     = {"llm", "inspect"};
+    char *bad_flag[]    = {"llm", "train", "--no-such-flag"};
     char *missing_val[] = {"llm", "train", "--lr"};
+    char *missing_cfg[] = {"llm", "train", "--config"};
+    char *bad_cfg[]     = {"llm", "train", "--config", "build/missing.conf"};
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(2, bad_cmd, &opts));
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(2, bad_ins, &opts));
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, bad_flag, &opts));
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, missing_val, &opts));
+    TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, missing_cfg, &opts));
+    TEST_ASSERT_EQUAL_INT(-1, cli_parse(4, bad_cfg, &opts));
 }
 
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_cli_defaults_and_usage);
     RUN_TEST(test_cli_parse_all_train_flags);
+    RUN_TEST(test_cli_config_file_loaded_and_overridden_by_flags);
     RUN_TEST(test_cli_parse_generate_inspect_help_and_errors);
     return UNITY_END();
 }

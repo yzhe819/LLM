@@ -4,33 +4,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "config.h"
+#include "constants.h"
 #include "model.h"
 
 /*
  * Checkpoint & Model Import/Export subsystem.
- *
- * Supports two clean, self-describing binary formats:
- *
- * 1. llm.c Weights Format (.bin):
- *    - Magic:   20240326 (exact karpathy/llm.c magic)
- *    - Version: 3 (includes padded_vocab_size)
- *    - Contains: 256-int32 header + 16 raw FP32 parameter tensors
- *    - Compatible with official karpathy/llm.c checkpoints and our
- *      Python HuggingFace / local model importers!
- *
- * 2. Full Resumable Training Checkpoint (.ckpt):
- *    - Magic:   20240327
- *    - Version: 1
- *    - Contains: model config + step + loss + RNG state + dataloader cursor
- *                + model weights + AdamW m & v optimizer buffers
- *    - Written ATOMICALLY (temp file -> fflush -> fsync -> rename) so
- *      stopping training at any time NEVER corrupts your checkpoint!
+ * Binary format magic & version constants are defined in include/constants.h.
  */
-#define LLMC_MODEL_MAGIC    20240326
-#define LLMC_MODEL_VERSION  3
-
-#define LLM_CKPT_MAGIC      20240327
-#define LLM_CKPT_VERSION    1
 
 typedef struct {
     int      step;              /* Completed optimization steps (0-based)       */

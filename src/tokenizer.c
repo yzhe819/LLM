@@ -30,27 +30,26 @@ int tokenizer_init(Tokenizer *tok, const char *filename) {
         return -1;
     }
 
-    uint32_t header[256];
-    if (fread(header, sizeof(uint32_t), 256, fp) != 256) {
+    uint32_t header[LLM_HEADER_INTS];
+    if (fread(header, sizeof(uint32_t), LLM_HEADER_INTS, fp) != LLM_HEADER_INTS) {
         fprintf(stderr, "[ERROR] Truncated tokenizer header in '%s'.\n", filename);
         fclose(fp);
         return -1;
     }
 
-    if (header[0] != LLMC_TOKENIZER_MAGIC) {
+    if (header[HDR_MAGIC] != LLMC_TOKENIZER_MAGIC) {
         fprintf(stderr, "[ERROR] Bad magic in tokenizer '%s' (got %u, expected %u).\n",
-                filename, header[0], (unsigned)LLMC_TOKENIZER_MAGIC);
+                filename, header[HDR_MAGIC], (unsigned)LLMC_TOKENIZER_MAGIC);
         fclose(fp);
         return -1;
     }
 
-    uint32_t version = header[1];
-    tok->vocab_size = header[2];
-    if (version == 1) {
-        /* Version 1 defaulted to GPT-2 EOT (50256) if vocab fits */
-        tok->eot_token = (tok->vocab_size > 50256) ? 50256 : 0;
-    } else if (version == 2) {
-        tok->eot_token = (int)header[3];
+    uint32_t version = header[HDR_VERSION];
+    tok->vocab_size = header[HDR_TOK_VOCAB_SIZE];
+    if (version == LLMC_TOKENIZER_VERSION_V1) {
+        tok->eot_token = (tok->vocab_size > LLMC_GPT2_EOT_TOKEN) ? LLMC_GPT2_EOT_TOKEN : 0;
+    } else if (version == LLMC_TOKENIZER_VERSION_V2) {
+        tok->eot_token = (int)header[HDR_TOK_EOT_TOKEN];
     } else {
         fprintf(stderr, "[ERROR] Unsupported tokenizer version %u in '%s'.\n", version, filename);
         fclose(fp);

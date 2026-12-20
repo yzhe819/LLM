@@ -22,11 +22,14 @@ import os
 import urllib.request
 
 from bpe_tokenizer import ByteTokenizer, GPT2BPETokenizer
-from llmc_format import write_llmc_dataset
-
-TINY_SHAKESPEARE_URL = (
-    "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
+from constants import (
+    DEFAULT_VAL_RATIO,
+    MIN_DATASET_CHARS,
+    MIN_DATASET_TOKENS,
+    MIN_SPLIT_TOKENS,
+    TINY_SHAKESPEARE_URL,
 )
+from llmc_format import write_llmc_dataset
 
 
 def main() -> int:
@@ -59,8 +62,8 @@ def main() -> int:
     parser.add_argument(
         "--val-ratio",
         type=float,
-        default=0.1,
-        help="Fraction of tokens reserved for val.bin (default: 0.1)",
+        default=DEFAULT_VAL_RATIO,
+        help="Fraction of tokens reserved for val.bin",
     )
 
     args = parser.parse_args()
@@ -77,7 +80,7 @@ def main() -> int:
     with open(input_path, "r", encoding="utf-8") as fp:
         text = fp.read()
 
-    if len(text) < 64:
+    if len(text) < MIN_DATASET_CHARS:
         raise ValueError(f"Input text '{input_path}' is too short ({len(text)} chars).")
 
     if args.tokenizer == "byte":
@@ -89,11 +92,11 @@ def main() -> int:
         tok = GPT2BPETokenizer.from_dir(args.vocab_dir)
         tokens = tok.encode(text)
 
-    if len(tokens) < 32:
+    if len(tokens) < MIN_DATASET_TOKENS:
         raise ValueError(f"Encoded dataset has only {len(tokens)} tokens — need more text.")
 
     split_idx = int(len(tokens) * (1.0 - args.val_ratio))
-    split_idx = max(16, min(len(tokens) - 16, split_idx))
+    split_idx = max(MIN_SPLIT_TOKENS, min(len(tokens) - MIN_SPLIT_TOKENS, split_idx))
 
     train_tokens = tokens[:split_idx]
     val_tokens = tokens[split_idx:]

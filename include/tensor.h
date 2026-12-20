@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include "config.h"
+#include "constants.h"
 
 /*
  * All 16 parameter tensors of GPT-2, stored in the EXACT order expected by
@@ -12,8 +13,6 @@
  * once and allocate a single contiguous float buffer. Each pointer below
  * points to its slice inside that contiguous memory block.
  */
-#define NUM_PARAMETER_TENSORS 16
-
 typedef struct {
     float *wte;      /* (Vp, C)         Token embeddings (also tied to lm_head) */
     float *wpe;      /* (maxT, C)       Position embeddings                     */
@@ -67,25 +66,27 @@ typedef struct {
 
 /*
  * Scratch activation-gradient buffers for the backward pass.
- * Unlike forward activations (which must retain all L layers), backward only
- * needs one layer's worth of scratch buffers at a time, saving significant RAM.
+ * The first 10 fields (dresidual_in .. dfcproj) are contiguous single-layer
+ * scratch buffers so model_backward can reset them in one memset().
  */
 #define NUM_GRAD_ACT_TENSORS 16
 
 typedef struct {
+    /* Per-layer scratch buffers (contiguous, cleared once per transformer block) */
     float *dresidual_in;  /* (B, T, C)        Grad at input of current block    */
     float *dresidual2;    /* (B, T, C)        Grad after attention residual     */
-    float *dresidual3;    /* (B, T, C)        Grad at output of current block   */
     float *dln1;          /* (B, T, C)        Grad into LayerNorm 1             */
     float *dqkv;          /* (B, T, 3*C)      Grad into QKV projection          */
     float *datty;         /* (B, T, C)        Grad into attention output        */
-    float *dpreatt;       /* (B, NH, T, T)    Grad into pre-softmax scores      */
-    float *datt;          /* (B, NH, T, T)    Grad into attention weights       */
     float *dattproj;      /* (B, T, C)        Grad into attention projection    */
     float *dln2;          /* (B, T, C)        Grad into LayerNorm 2             */
     float *dfch;          /* (B, T, 4*C)      Grad into MLP pre-GELU            */
     float *dfch_gelu;     /* (B, T, 4*C)      Grad into MLP post-GELU           */
     float *dfcproj;       /* (B, T, C)        Grad into MLP down-projection     */
+    /* Cross-layer / head / attention-internal buffers */
+    float *dresidual3;    /* (B, T, C)        Incoming grad at top of block     */
+    float *dpreatt;       /* (B, NH, T, T)    Grad into pre-softmax scores      */
+    float *datt;          /* (B, NH, T, T)    Grad into attention weights       */
     float *dlnf;          /* (B, T, C)        Grad into final LayerNorm         */
     float *dlogits;       /* (B, T, Vp)       Grad into logits                  */
     float *dlosses;       /* (B, T)           Grad seed for cross-entropy loss  */

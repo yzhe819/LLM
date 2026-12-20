@@ -9,32 +9,19 @@
 #include <sys/stat.h>
 #include <time.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 void *llm_malloc_check(size_t bytes, const char *file, int line) {
-    if (bytes == 0) {
-        bytes = 1;
-    }
-    void *ptr = malloc(bytes);
+    void *ptr = malloc(bytes ? bytes : 1);
     if (!ptr) {
-        fprintf(stderr, "[ERROR] Out of memory allocating %zu bytes at %s:%d\n",
-                bytes, file, line);
+        fprintf(stderr, "[ERROR] OOM malloc(%zu) at %s:%d\n", bytes, file, line);
         exit(EXIT_FAILURE);
     }
     return ptr;
 }
 
 void *llm_calloc_check(size_t count, size_t size, const char *file, int line) {
-    if (count == 0 || size == 0) {
-        count = 1;
-        size = 1;
-    }
-    void *ptr = calloc(count, size);
+    void *ptr = calloc(count ? count : 1, size ? size : 1);
     if (!ptr) {
-        fprintf(stderr, "[ERROR] Out of memory calloc(%zu, %zu) at %s:%d\n",
-                count, size, file, line);
+        fprintf(stderr, "[ERROR] OOM calloc(%zu, %zu) at %s:%d\n", count, size, file, line);
         exit(EXIT_FAILURE);
     }
     return ptr;
@@ -43,7 +30,7 @@ void *llm_calloc_check(size_t count, size_t size, const char *file, int line) {
 FILE *llm_fopen_check(const char *path, const char *mode, const char *file, int line) {
     FILE *fp = fopen(path, mode);
     if (!fp) {
-        fprintf(stderr, "[ERROR] Failed to open '%s' (mode '%s') at %s:%d: %s\n",
+        fprintf(stderr, "[ERROR] fopen('%s', '%s') failed at %s:%d: %s\n",
                 path, mode, file, line, strerror(errno));
         exit(EXIT_FAILURE);
     }
@@ -52,28 +39,25 @@ FILE *llm_fopen_check(const char *path, const char *mode, const char *file, int 
 
 void llm_fread_check(void *ptr, size_t size, size_t count, FILE *fp, const char *file, int line) {
     if (count == 0) return;
-    size_t read = fread(ptr, size, count, fp);
-    if (read != count) {
-        fprintf(stderr, "[ERROR] fread expected %zu items (size %zu) but got %zu at %s:%d\n",
-                count, size, read, file, line);
+    size_t n = fread(ptr, size, count, fp);
+    if (n != count) {
+        fprintf(stderr, "[ERROR] fread got %zu/%zu items at %s:%d\n", n, count, file, line);
         exit(EXIT_FAILURE);
     }
 }
 
 void llm_fwrite_check(const void *ptr, size_t size, size_t count, FILE *fp, const char *file, int line) {
     if (count == 0) return;
-    size_t written = fwrite(ptr, size, count, fp);
-    if (written != count) {
-        fprintf(stderr, "[ERROR] fwrite expected %zu items (size %zu) but wrote %zu at %s:%d\n",
-                count, size, written, file, line);
+    size_t n = fwrite(ptr, size, count, fp);
+    if (n != count) {
+        fprintf(stderr, "[ERROR] fwrite wrote %zu/%zu items at %s:%d\n", n, count, file, line);
         exit(EXIT_FAILURE);
     }
 }
 
 void llm_fseek_check(FILE *fp, long offset, int whence, const char *file, int line) {
     if (fseek(fp, offset, whence) != 0) {
-        fprintf(stderr, "[ERROR] fseek failed at %s:%d: %s\n",
-                file, line, strerror(errno));
+        fprintf(stderr, "[ERROR] fseek failed at %s:%d: %s\n", file, line, strerror(errno));
         exit(EXIT_FAILURE);
     }
 }
@@ -84,65 +68,54 @@ int llm_file_exists(const char *path) {
     return (stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
 }
 
+static int mkdir_if_missing(const char *dir) {
+    return (mkdir(dir, LLM_DIR_PERMS) == 0 || errno == EEXIST) ? 0 : -1;
+}
+
 int llm_ensure_parent_dir(const char *path) {
     if (!path || path[0] == '\0') return -1;
 
-    char buf[1024];
+    char buf[LLM_MAX_PATH_LEN];
     size_t len = strlen(path);
     if (len >= sizeof(buf)) return -1;
     memcpy(buf, path, len + 1);
 
-    /* Strip filename to get parent directory path. */
-    char *last_slash = strrchr(buf, '/');
-    if (!last_slash || last_slash == buf) {
-        return 0; /* Current directory or root directory already exists. */
-    }
-    *last_slash = '\0';
+    char *slash = strrchr(buf, '/');
+    if (!slash || slash == buf) return 0;
+    *slash = '\0';
 
-    /* Create directories incrementally from left to right. */
     for (char *p = buf + 1; *p != '\0'; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
-                return -1;
-            }
+            if (mkdir_if_missing(buf) != 0) return -1;
             *p = '/';
         }
     }
-    if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
-        return -1;
-    }
-    return 0;
+    return mkdir_if_missing(buf);
 }
 
 double llm_time_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * LLM_NS_TO_SEC;
 }
 
 uint32_t llm_rand_u32(uint64_t *state) {
     /* xorshift64* — identical to karpathy/llm.c */
-    uint64_t x = *state;
-    if (x == 0) {
-        x = 0x9E3779B97F4A7C15ULL; /* Guard against zero seed */
-    }
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
+    uint64_t x = (*state != 0) ? *state : LLM_RNG_FALLBACK_SEED;
+    x ^= x >> LLM_RNG_SHIFT_1;
+    x ^= x << LLM_RNG_SHIFT_2;
+    x ^= x >> LLM_RNG_SHIFT_3;
     *state = x;
-    return (uint32_t)((x * 0x2545F4914F6CDD1DULL) >> 32);
+    return (uint32_t)((x * LLM_RNG_MULTIPLIER) >> 32);
 }
 
 float llm_rand_f32(uint64_t *state) {
-    /* 24-bit uniform float in [0, 1) */
-    return (float)(llm_rand_u32(state) >> 8) / 16777216.0f;
+    return (float)(llm_rand_u32(state) >> LLM_RNG_F32_SHIFT) / LLM_RNG_F32_SCALE;
 }
 
 float llm_rand_normal(uint64_t *state) {
-    /* Box-Muller transform for standard normal N(0, 1) */
-    float u1 = llm_rand_f32(state);
+    float u1 = fmaxf(llm_rand_f32(state), LLM_RNG_BOX_MULLER_EPS);
     float u2 = llm_rand_f32(state);
-    if (u1 < 1e-7f) u1 = 1e-7f;
-    return sqrtf(-2.0f * logf(u1)) * cosf((float)(2.0 * M_PI) * u2);
+    return sqrtf(-2.0f * logf(u1)) * cosf((float)(2.0 * LLM_PI) * u2);
 }

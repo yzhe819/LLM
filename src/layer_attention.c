@@ -1,4 +1,5 @@
 #include "layers.h"
+#include "constants.h"
 #include <float.h>
 #include <math.h>
 #include <stddef.h>
@@ -18,7 +19,7 @@
 
 void attention_forward(float *out, float *preatt, float *att, const float *inp,
                        int B, int T, int C, int NH) {
-    int C3 = 3 * C;
+    int C3 = LLM_QKV_FACTOR * C;
     int hs = C / NH; /* Head size */
     float scale = 1.0f / sqrtf((float)hs);
 
@@ -86,7 +87,7 @@ void attention_backward(float *dinp, float *dpreatt, float *datt,
      * Uses the O(T) softmax backward identity:
      *   dpreatt[t2] = att[t2] * (datt[t2] - sum_j(att[j] * datt[j]))
      */
-    int C3 = 3 * C;
+    int C3 = LLM_QKV_FACTOR * C;
     int hs = C / NH;
     float scale = 1.0f / sqrtf((float)hs);
 

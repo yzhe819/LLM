@@ -20,9 +20,11 @@ A clean, modular, single-responsibility implementation of GPT-2 training and inf
 
 ```text
 llm/
-├── Makefile                       # Build targets: make, make pure, make test, make clean
+├── Makefile                       # Build targets: make, make pure, make test, make coverage
+├── llm.conf                       # Runtime key=value config file (pass via --config llm.conf)
 ├── include/                       # Public C11 headers (one per module)
-│   ├── config.h                   # GPT2Config, TrainConfig, SampleConfig structs
+│   ├── constants.h                # Central constants file (all magic numbers, indices & defaults)
+│   ├── config.h                   # GPT2Config, TrainConfig, SampleConfig, PathConfig & loader API
 │   ├── utils.h                    # Checked I/O, timers, deterministic xorshift64* PRNG
 │   ├── tensor.h                   # Contiguous arena allocators for params/activations/grads
 │   ├── layers.h                   # Forward & backward signatures for all 7 layers
@@ -35,6 +37,7 @@ llm/
 │   ├── signal_handler.h           # Graceful Ctrl+C / SIGTERM & stop-file handler
 │   └── cli.h                      # Command-line argument parser
 ├── src/                           # C11 implementations (each file = one idea)
+│   ├── config.c                   # Default init & key=value runtime config file parser (llm.conf)
 │   ├── utils.c                    # Memory, file I/O, monotonic clock, PRNG
 │   ├── tensor.c                   # Parameter & activation layout + single-buffer allocation
 │   ├── layer_embedding.c          # Token + position embedding (forward & backward)
@@ -54,6 +57,7 @@ llm/
 │   ├── cli.c                      # Parses train / generate / inspect subcommands
 │   └── main.c                     # Clean top-level training & generation loop
 ├── tools/                         # Zero-dependency Python 3 tools
+│   ├── constants.py               # Central Python constants (mirrors include/constants.h)
 │   ├── llmc_format.py             # Binary format writers/readers (.bin model/tokenizer/data)
 │   ├── safetensors_reader.py      # Pure-Python HuggingFace .safetensors parser (F32/F16/BF16)
 │   ├── bpe_tokenizer.py           # Pure-Python GPT-2 BPE & Byte tokenizers
@@ -117,14 +121,12 @@ make coverage
 # Step 1: Prepare the bundled sample text into train.bin, val.bin, tokenizer.bin
 python3 tools/prepare_dataset.py --input data/sample.txt --out-dir data/sample_byte
 
-# Step 2: Train a small GPT-2 model from scratch (press Ctrl+C at ANY time to stop!)
-./llm train --init-scratch \
-    --layers 4 --heads 4 --channels 128 --vocab-size 256 --max-seq-len 128 \
+# Step 2: Train a small GPT-2 model from scratch (loads defaults from llm.conf; press Ctrl+C anytime!)
+./llm train --config llm.conf --init-scratch \
     --train-data data/sample_byte/train.bin \
     --val-data data/sample_byte/val.bin \
     --tokenizer data/sample_byte/tokenizer.bin \
-    -B 4 -T 64 --steps 0 --save-every 25 \
-    --checkpoint checkpoints/sample.ckpt \
+    --steps 0 --checkpoint checkpoints/sample.ckpt \
     --export checkpoints/sample_weights.bin
 ```
 

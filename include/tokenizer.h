@@ -2,17 +2,12 @@
 #define LLM_TOKENIZER_H
 
 #include <stdint.h>
+#include "constants.h"
 
 /*
- * Binary tokenizer reader compatible with karpathy/llm.c `tokenizer.bin`
- * (magic = 20240328, version 1 or version 2 with EOT token).
- *
- * Supports:
- *   - Decoding token IDs to UTF-8 text pieces during generation
- *   - Simple greedy longest-match encoding of short prompts in pure C
- *     (for full-speed GPT-2 BPE encoding of large corpora, use tools/prepare_dataset.py)
+ * Binary tokenizer reader compatible with karpathy/llm.c `tokenizer.bin`.
+ * Magic & version constants live in include/constants.h.
  */
-#define LLMC_TOKENIZER_MAGIC 20240328
 
 typedef struct {
     uint32_t  vocab_size;

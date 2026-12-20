@@ -8,18 +8,81 @@
 #include <string.h>
 
 /*
- * GPT-2 Transformer Model Lifecycle
- *
- * Connects the 7 standalone layers in src/layer_*.c into the standard
- * Pre-LN GPT-2 decoder-only transformer architecture (matching karpathy/llm.c):
- *
- *   tokens -> Embedding (wte + wpe)
- *          -> L x TransformerBlock:
- *               x = x + Attention(LayerNorm1(x))
- *               x = x + MLP(LayerNorm2(x))
- *          -> Final LayerNorm
- *          -> LM Head (tied to wte) -> logits -> Softmax -> Cross-Entropy Loss
+ * GPT-2 Transformer Model Lifecycle (matching karpathy/llm.c)
  */
+
+static void fill_normal(float *dst, size_t n, float std, uint64_t *rng) {
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = llm_rand_normal(rng) * std;
+    }
+}
+
+static void fill_const(float *dst, size_t n, float val) {
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = val;
+    }
+}
+
+/* View of one transformer block's parameter (or gradient) slices. */
+typedef struct {
+    float *ln1w, *ln1b;
+    float *qkvw, *qkvb;
+    float *attprojw, *attprojb;
+    float *ln2w, *ln2b;
+    float *fcw, *fcb;
+    float *fcprojw, *fcprojb;
+} LayerWeights;
+
+static LayerWeights slice_layer_weights(ParameterTensors t, int l, size_t C) {
+    size_t idx = (size_t)l;
+    LayerWeights w = {
+        .ln1w     = t.ln1w     + idx * C,
+        .ln1b     = t.ln1b     + idx * C,
+        .qkvw     = t.qkvw     + idx * LLM_QKV_FACTOR * C * C,
+        .qkvb     = t.qkvb     + idx * LLM_QKV_FACTOR * C,
+        .attprojw = t.attprojw + idx * C * C,
+        .attprojb = t.attprojb + idx * C,
+        .ln2w     = t.ln2w     + idx * C,
+        .ln2b     = t.ln2b     + idx * C,
+        .fcw      = t.fcw      + idx * LLM_MLP_EXPANSION * C * C,
+        .fcb      = t.fcb      + idx * LLM_MLP_EXPANSION * C,
+        .fcprojw  = t.fcprojw  + idx * C * LLM_MLP_EXPANSION * C,
+        .fcprojb  = t.fcprojb  + idx * C
+    };
+    return w;
+}
+
+/* View of one transformer block's activation slices. */
+typedef struct {
+    float *ln1, *ln1_mean, *ln1_rstd;
+    float *qkv, *atty, *preatt, *att, *attproj, *residual2;
+    float *ln2, *ln2_mean, *ln2_rstd;
+    float *fch, *fch_gelu, *fcproj, *residual3;
+} LayerActs;
+
+static LayerActs slice_layer_acts(ActivationTensors a, int l, size_t bt, size_t C, size_t bnh_tt) {
+    size_t idx = (size_t)l;
+    size_t btc = bt * C;
+    LayerActs s = {
+        .ln1       = a.ln1       + idx * btc,
+        .ln1_mean  = a.ln1_mean  + idx * bt,
+        .ln1_rstd  = a.ln1_rstd  + idx * bt,
+        .qkv       = a.qkv       + idx * LLM_QKV_FACTOR * btc,
+        .atty      = a.atty      + idx * btc,
+        .preatt    = a.preatt    + idx * bnh_tt,
+        .att       = a.att       + idx * bnh_tt,
+        .attproj   = a.attproj   + idx * btc,
+        .residual2 = a.residual2 + idx * btc,
+        .ln2       = a.ln2       + idx * btc,
+        .ln2_mean  = a.ln2_mean  + idx * bt,
+        .ln2_rstd  = a.ln2_rstd  + idx * bt,
+        .fch       = a.fch       + idx * LLM_MLP_EXPANSION * btc,
+        .fch_gelu  = a.fch_gelu  + idx * LLM_MLP_EXPANSION * btc,
+        .fcproj    = a.fcproj    + idx * btc,
+        .residual3 = a.residual3 + idx * btc
+    };
+    return s;
+}
 
 void gpt2_alloc_empty(GPT2 *model, GPT2Config config) {
     memset(model, 0, sizeof(GPT2));
@@ -29,7 +92,6 @@ void gpt2_alloc_empty(GPT2 *model, GPT2Config config) {
                 config.vocab_size, config.padded_vocab_size, config.max_seq_len);
         exit(EXIT_FAILURE);
     }
-
     model->config = config;
     model->num_parameters = tensor_fill_param_sizes(model->param_sizes, config);
     model->params_memory = tensor_alloc_params(&model->params, model->param_sizes);
@@ -39,50 +101,25 @@ void gpt2_alloc_empty(GPT2 *model, GPT2Config config) {
 void gpt2_init_random(GPT2 *model, GPT2Config config, uint64_t *rng_state) {
     gpt2_alloc_empty(model, config);
 
-    size_t V    = (size_t)config.vocab_size;
-    size_t C    = (size_t)config.channels;
-    size_t maxT = (size_t)config.max_seq_len;
-    size_t L    = (size_t)config.num_layers;
+    size_t V = (size_t)config.vocab_size;
+    size_t C = (size_t)config.channels;
+    size_t L = (size_t)config.num_layers;
 
-    /* Standard GPT-2 initialization scales */
-    float std_base = 0.02f;
-    float std_pos  = 0.01f;
-    float std_proj = 0.02f / sqrtf(2.0f * (float)L); /* Residual projection scaling */
+    float std_base = LLM_INIT_STD_BASE;
+    float std_proj = LLM_INIT_STD_BASE / sqrtf(2.0f * (float)L);
 
-    /* Token embeddings: initialize real vocab rows [0, V), keep [V, Vp) zero */
-    for (size_t i = 0; i < V * C; i++) {
-        model->params.wte[i] = llm_rand_normal(rng_state) * std_base;
-    }
+    /* Real vocab rows [0, V) randomized; padded rows [V, Vp) stay 0 */
+    fill_normal(model->params.wte,      V * C,                             std_base,         rng_state);
+    fill_normal(model->params.wpe,      model->param_sizes[PARAM_IDX_WPE], LLM_INIT_STD_POS, rng_state);
+    fill_normal(model->params.qkvw,     model->param_sizes[PARAM_IDX_QKVW],     std_base,    rng_state);
+    fill_normal(model->params.fcw,      model->param_sizes[PARAM_IDX_FCW],      std_base,    rng_state);
+    fill_normal(model->params.attprojw, model->param_sizes[PARAM_IDX_ATTPROJW], std_proj,    rng_state);
+    fill_normal(model->params.fcprojw,  model->param_sizes[PARAM_IDX_FCPROJW],  std_proj,    rng_state);
 
-    /* Position embeddings */
-    for (size_t i = 0; i < maxT * C; i++) {
-        model->params.wpe[i] = llm_rand_normal(rng_state) * std_pos;
-    }
-
-    /* LayerNorm weights start at 1.0 (biases already 0.0 from calloc) */
-    for (size_t i = 0; i < L * C; i++) {
-        model->params.ln1w[i] = 1.0f;
-        model->params.ln2w[i] = 1.0f;
-    }
-    for (size_t i = 0; i < C; i++) {
-        model->params.lnfw[i] = 1.0f;
-    }
-
-    /* Attention QKV & MLP up-projection weights */
-    for (size_t i = 0; i < model->param_sizes[4]; i++) {
-        model->params.qkvw[i] = llm_rand_normal(rng_state) * std_base;
-    }
-    for (size_t i = 0; i < model->param_sizes[10]; i++) {
-        model->params.fcw[i] = llm_rand_normal(rng_state) * std_base;
-    }
-
-    /* Residual output projections scaled by 1 / sqrt(2 * L) */
-    for (size_t i = 0; i < model->param_sizes[6]; i++) {
-        model->params.attprojw[i] = llm_rand_normal(rng_state) * std_proj;
-    }
-    for (size_t i = 0; i < model->param_sizes[12]; i++) {
-        model->params.fcprojw[i] = llm_rand_normal(rng_state) * std_proj;
-    }
+    /* LayerNorm scales = 1.0 (biases already 0.0 from calloc) */
+    fill_const(model->params.ln1w, L * C, LLM_INIT_LN_WEIGHT);
+    fill_const(model->params.ln2w, L * C, LLM_INIT_LN_WEIGHT);
+    fill_const(model->params.lnfw, C,     LLM_INIT_LN_WEIGHT);
 }
 
 void gpt2_ensure_optimizer_state(GPT2 *model) {
@@ -94,19 +131,15 @@ void gpt2_ensure_optimizer_state(GPT2 *model) {
 
 static void gpt2_ensure_activations(GPT2 *model, int B, int T) {
     if (model->acts_memory != NULL && model->batch_size == B && model->seq_len == T) {
-        return; /* Existing buffers already match (B, T) */
+        return;
     }
-
-    /* Release previous buffers if dimensions changed */
     free(model->acts_memory);
     free(model->grads_acts_memory);
     free(model->inputs);
     free(model->targets);
 
-    model->acts_memory = NULL;
     model->grads_acts_memory = NULL;
     model->num_grad_acts = 0;
-
     model->batch_size = B;
     model->seq_len = T;
     model->num_activations = tensor_fill_act_sizes(model->act_sizes, model->config, B, T);
@@ -119,288 +152,158 @@ static void gpt2_ensure_activations(GPT2 *model, int B, int T) {
 
 void gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int T) {
     if (model->params_memory == NULL) {
-        fprintf(stderr, "[ERROR] gpt2_forward called before model was initialized or loaded.\n");
+        fprintf(stderr, "[ERROR] gpt2_forward called on uninitialized model.\n");
         exit(EXIT_FAILURE);
     }
 
-    int V    = model->config.vocab_size;
-    int Vp   = model->config.padded_vocab_size;
-    int L    = model->config.num_layers;
-    int NH   = model->config.num_heads;
-    int C    = model->config.channels;
-    int maxT = model->config.max_seq_len;
+    int V = model->config.vocab_size, Vp = model->config.padded_vocab_size;
+    int L = model->config.num_layers, NH = model->config.num_heads;
+    int C = model->config.channels,   maxT = model->config.max_seq_len;
 
     if (B <= 0 || T <= 0 || T > maxT) {
-        fprintf(stderr, "[ERROR] Invalid forward dimensions B=%d, T=%d (max_seq_len=%d)\n",
-                B, T, maxT);
+        fprintf(stderr, "[ERROR] Invalid forward shape B=%d, T=%d (maxT=%d)\n", B, T, maxT);
         exit(EXIT_FAILURE);
     }
 
-    /* Validate token IDs up front to prevent out-of-bounds embedding reads */
     size_t bt = (size_t)B * (size_t)T;
     for (size_t i = 0; i < bt; i++) {
-        if (inputs[i] < 0 || inputs[i] >= V) {
-            fprintf(stderr, "[ERROR] Input token %d out of range [0, %d)\n", inputs[i], V);
-            exit(EXIT_FAILURE);
-        }
-        if (targets != NULL && (targets[i] < 0 || targets[i] >= V)) {
-            fprintf(stderr, "[ERROR] Target token %d out of range [0, %d)\n", targets[i], V);
+        if (inputs[i] < 0 || inputs[i] >= V || (targets && (targets[i] < 0 || targets[i] >= V))) {
+            fprintf(stderr, "[ERROR] Token ID out of range [0, %d)\n", V);
             exit(EXIT_FAILURE);
         }
     }
 
     gpt2_ensure_activations(model, B, T);
-
-    /* Cache inputs and targets so gpt2_backward() can reuse them */
     memcpy(model->inputs, inputs, bt * sizeof(int));
-    if (targets != NULL) {
-        memcpy(model->targets, targets, bt * sizeof(int));
-    }
+    if (targets) memcpy(model->targets, targets, bt * sizeof(int));
 
-    ParameterTensors  params = model->params;
-    ActivationTensors acts   = model->acts;
-
-    /* 1. Token + position embeddings */
-    encoder_forward(acts.encoded, inputs, params.wte, params.wpe, B, T, C);
-
-    /* 2. Stack of L Transformer blocks */
-    size_t btc   = bt * (size_t)C;
-    size_t bt3c  = bt * (size_t)(3 * C);
-    size_t bt4c  = bt * (size_t)(4 * C);
+    size_t btc    = bt * (size_t)C;
     size_t bnh_tt = (size_t)B * (size_t)NH * (size_t)T * (size_t)T;
 
+    /* 1. Token + position embeddings */
+    encoder_forward(model->acts.encoded, inputs, model->params.wte, model->params.wpe, B, T, C);
+
+    /* 2. Transformer blocks */
     for (int l = 0; l < L; l++) {
-        const float *residual = (l == 0) ? acts.encoded
-                                         : acts.residual3 + (size_t)(l - 1) * btc;
+        const float *res = (l == 0) ? model->acts.encoded
+                                    : model->acts.residual3 + (size_t)(l - 1) * btc;
+        LayerWeights w = slice_layer_weights(model->params, l, (size_t)C);
+        LayerActs    a = slice_layer_acts(model->acts, l, bt, (size_t)C, bnh_tt);
 
-        /* Layer parameters */
-        const float *ln1w     = params.ln1w     + (size_t)l * C;
-        const float *ln1b     = params.ln1b     + (size_t)l * C;
-        const float *qkvw     = params.qkvw     + (size_t)l * (3 * C) * C;
-        const float *qkvb     = params.qkvb     + (size_t)l * (3 * C);
-        const float *attprojw = params.attprojw + (size_t)l * C * C;
-        const float *attprojb = params.attprojb + (size_t)l * C;
-        const float *ln2w     = params.ln2w     + (size_t)l * C;
-        const float *ln2b     = params.ln2b     + (size_t)l * C;
-        const float *fcw      = params.fcw      + (size_t)l * (4 * C) * C;
-        const float *fcb      = params.fcb      + (size_t)l * (4 * C);
-        const float *fcprojw  = params.fcprojw  + (size_t)l * C * (4 * C);
-        const float *fcprojb  = params.fcprojb  + (size_t)l * C;
+        layernorm_forward(a.ln1, a.ln1_mean, a.ln1_rstd, res, w.ln1w, w.ln1b, B, T, C);
+        matmul_forward(a.qkv, a.ln1, w.qkvw, w.qkvb, B, T, C, LLM_QKV_FACTOR * C);
+        attention_forward(a.atty, a.preatt, a.att, a.qkv, B, T, C, NH);
+        matmul_forward(a.attproj, a.atty, w.attprojw, w.attprojb, B, T, C, C);
+        residual_forward(a.residual2, res, a.attproj, (int)btc);
 
-        /* Layer activation slices */
-        float *ln1       = acts.ln1       + (size_t)l * btc;
-        float *ln1_mean  = acts.ln1_mean  + (size_t)l * bt;
-        float *ln1_rstd  = acts.ln1_rstd  + (size_t)l * bt;
-        float *qkv       = acts.qkv       + (size_t)l * bt3c;
-        float *atty      = acts.atty      + (size_t)l * btc;
-        float *preatt    = acts.preatt    + (size_t)l * bnh_tt;
-        float *att       = acts.att       + (size_t)l * bnh_tt;
-        float *attproj   = acts.attproj   + (size_t)l * btc;
-        float *residual2 = acts.residual2 + (size_t)l * btc;
-        float *ln2       = acts.ln2       + (size_t)l * btc;
-        float *ln2_mean  = acts.ln2_mean  + (size_t)l * bt;
-        float *ln2_rstd  = acts.ln2_rstd  + (size_t)l * bt;
-        float *fch       = acts.fch       + (size_t)l * bt4c;
-        float *fch_gelu  = acts.fch_gelu  + (size_t)l * bt4c;
-        float *fcproj    = acts.fcproj    + (size_t)l * btc;
-        float *residual3 = acts.residual3 + (size_t)l * btc;
-
-        /* Attention sub-block */
-        layernorm_forward(ln1, ln1_mean, ln1_rstd, residual, ln1w, ln1b, B, T, C);
-        matmul_forward(qkv, ln1, qkvw, qkvb, B, T, C, 3 * C);
-        attention_forward(atty, preatt, att, qkv, B, T, C, NH);
-        matmul_forward(attproj, atty, attprojw, attprojb, B, T, C, C);
-        residual_forward(residual2, residual, attproj, (int)btc);
-
-        /* Feed-forward (MLP) sub-block */
-        layernorm_forward(ln2, ln2_mean, ln2_rstd, residual2, ln2w, ln2b, B, T, C);
-        matmul_forward(fch, ln2, fcw, fcb, B, T, C, 4 * C);
-        gelu_forward(fch_gelu, fch, (int)bt4c);
-        matmul_forward(fcproj, fch_gelu, fcprojw, fcprojb, B, T, 4 * C, C);
-        residual_forward(residual3, residual2, fcproj, (int)btc);
+        layernorm_forward(a.ln2, a.ln2_mean, a.ln2_rstd, a.residual2, w.ln2w, w.ln2b, B, T, C);
+        matmul_forward(a.fch, a.ln2, w.fcw, w.fcb, B, T, C, LLM_MLP_EXPANSION * C);
+        gelu_forward(a.fch_gelu, a.fch, (int)(LLM_MLP_EXPANSION * btc));
+        matmul_forward(a.fcproj, a.fch_gelu, w.fcprojw, w.fcprojb, B, T, LLM_MLP_EXPANSION * C, C);
+        residual_forward(a.residual3, a.residual2, a.fcproj, (int)btc);
     }
 
-    /* 3. Final LayerNorm and tied language-modeling head */
-    const float *last_residual = acts.residual3 + (size_t)(L - 1) * btc;
-    layernorm_forward(acts.lnf, acts.lnf_mean, acts.lnf_rstd,
-                      last_residual, params.lnfw, params.lnfb, B, T, C);
-    matmul_forward(acts.logits, acts.lnf, params.wte, NULL, B, T, C, Vp);
+    /* 3. Final LayerNorm + tied LM head */
+    const float *last_res = model->acts.residual3 + (size_t)(L - 1) * btc;
+    layernorm_forward(model->acts.lnf, model->acts.lnf_mean, model->acts.lnf_rstd,
+                      last_res, model->params.lnfw, model->params.lnfb, B, T, C);
+    matmul_forward(model->acts.logits, model->acts.lnf, model->params.wte, NULL, B, T, C, Vp);
 
-    /* 4. Optional softmax + cross-entropy loss (skipped during fast inference) */
+    /* 4. Optional softmax + cross-entropy loss */
     if (targets != NULL) {
-        softmax_forward(acts.probs, acts.logits, B, T, V, Vp);
-        crossentropy_forward(acts.losses, acts.probs, targets, B, T, Vp);
-
-        float loss_sum = 0.0f;
-        for (size_t i = 0; i < bt; i++) {
-            loss_sum += acts.losses[i];
-        }
-        model->mean_loss = loss_sum / (float)bt;
+        softmax_forward(model->acts.probs, model->acts.logits, B, T, V, Vp);
+        crossentropy_forward(model->acts.losses, model->acts.probs, targets, B, T, Vp);
+        float sum = 0.0f;
+        for (size_t i = 0; i < bt; i++) sum += model->acts.losses[i];
+        model->mean_loss = sum / (float)bt;
     } else {
         model->mean_loss = -1.0f;
     }
 }
 
 void gpt2_zero_grad(GPT2 *model) {
-    if (model->grads_memory != NULL) {
-        memset(model->grads_memory, 0, model->num_parameters * sizeof(float));
-    }
-    if (model->grads_acts_memory != NULL) {
-        memset(model->grads_acts_memory, 0, model->num_grad_acts * sizeof(float));
-    }
+    if (model->grads_memory)      memset(model->grads_memory,      0, model->num_parameters * sizeof(float));
+    if (model->grads_acts_memory) memset(model->grads_acts_memory, 0, model->num_grad_acts * sizeof(float));
 }
 
 void gpt2_backward(GPT2 *model) {
     if (model->mean_loss < 0.0f) {
-        fprintf(stderr, "[ERROR] gpt2_backward requires a preceding gpt2_forward with targets.\n");
+        fprintf(stderr, "[ERROR] gpt2_backward requires gpt2_forward with targets.\n");
         exit(EXIT_FAILURE);
     }
 
-    int B  = model->batch_size;
-    int T  = model->seq_len;
-    int V  = model->config.vocab_size;
-    int Vp = model->config.padded_vocab_size;
-    int L  = model->config.num_layers;
-    int NH = model->config.num_heads;
-    int C  = model->config.channels;
+    int B = model->batch_size, T = model->seq_len;
+    int V = model->config.vocab_size, Vp = model->config.padded_vocab_size;
+    int L = model->config.num_layers, NH = model->config.num_heads, C = model->config.channels;
 
-    /* Lazily allocate gradient buffers on first backward pass */
-    if (model->grads_memory == NULL) {
+    if (!model->grads_memory) {
         model->grads_memory = tensor_alloc_params(&model->grads, model->param_sizes);
     }
-    if (model->grads_acts_memory == NULL) {
+    if (!model->grads_acts_memory) {
         model->grads_acts_memory = tensor_alloc_grad_acts(
             &model->grads_acts, model->config, B, T, &model->num_grad_acts);
     }
-
-    /* Always clear scratch activation gradients before backprop */
     memset(model->grads_acts_memory, 0, model->num_grad_acts * sizeof(float));
 
-    ParameterTensors      params = model->params;
-    ParameterTensors      grads  = model->grads;
-    ActivationTensors     acts   = model->acts;
-    GradActivationTensors gacts  = model->grads_acts;
-
-    size_t bt   = (size_t)B * (size_t)T;
-    size_t btc  = bt * (size_t)C;
-    size_t bt3c = bt * (size_t)(3 * C);
-    size_t bt4c = bt * (size_t)(4 * C);
+    GradActivationTensors g = model->grads_acts;
+    size_t bt     = (size_t)B * (size_t)T;
+    size_t btc    = bt * (size_t)C;
     size_t bnh_tt = (size_t)B * (size_t)NH * (size_t)T * (size_t)T;
+    /* All 10 per-layer scratch buffers live contiguously before g.dresidual3 */
+    size_t layer_scratch_floats = (size_t)(g.dresidual3 - g.dresidual_in);
 
-    /* 1. Seed gradient of mean cross-entropy loss: dL/dloss[b, t] = 1 / (B * T) */
-    float dloss_mean = 1.0f / (float)bt;
-    for (size_t i = 0; i < bt; i++) {
-        gacts.dlosses[i] = dloss_mean;
-    }
+    fill_const(g.dlosses, bt, 1.0f / (float)bt);
+    crossentropy_softmax_backward(g.dlogits, g.dlosses, model->acts.probs, model->targets, B, T, V, Vp);
+    matmul_backward(g.dlnf, model->grads.wte, NULL, g.dlogits, model->acts.lnf, model->params.wte, B, T, C, Vp);
 
-    /* 2. Backprop through Softmax + Cross-Entropy */
-    crossentropy_softmax_backward(gacts.dlogits, gacts.dlosses,
-                                  acts.probs, model->targets, B, T, V, Vp);
+    const float *last_res = model->acts.residual3 + (size_t)(L - 1) * btc;
+    layernorm_backward(g.dresidual3, model->grads.lnfw, model->grads.lnfb,
+                       g.dlnf, last_res, model->params.lnfw,
+                       model->acts.lnf_mean, model->acts.lnf_rstd, B, T, C);
 
-    /* 3. Backprop through LM head (accumulates into grads.wte) */
-    matmul_backward(gacts.dlnf, grads.wte, NULL,
-                    gacts.dlogits, acts.lnf, params.wte, B, T, C, Vp);
-
-    /* 4. Backprop through Final LayerNorm -> populates gacts.dresidual3 */
-    const float *last_residual = acts.residual3 + (size_t)(L - 1) * btc;
-    layernorm_backward(gacts.dresidual3, grads.lnfw, grads.lnfb,
-                       gacts.dlnf, last_residual, params.lnfw,
-                       acts.lnf_mean, acts.lnf_rstd, B, T, C);
-
-    /* 5. Backprop through Transformer blocks in reverse order: L-1 down to 0 */
     for (int l = L - 1; l >= 0; l--) {
-        const float *residual_in = (l == 0) ? acts.encoded
-                                            : acts.residual3 + (size_t)(l - 1) * btc;
+        const float *res_in = (l == 0) ? model->acts.encoded
+                                       : model->acts.residual3 + (size_t)(l - 1) * btc;
+        memset(g.dresidual_in, 0, layer_scratch_floats * sizeof(float));
 
-        /* Clear single-layer scratch buffers (except incoming gacts.dresidual3) */
-        memset(gacts.dresidual_in, 0, btc  * sizeof(float));
-        memset(gacts.dresidual2,   0, btc  * sizeof(float));
-        memset(gacts.dln1,         0, btc  * sizeof(float));
-        memset(gacts.dqkv,         0, bt3c * sizeof(float));
-        memset(gacts.datty,        0, btc  * sizeof(float));
-        memset(gacts.dattproj,     0, btc  * sizeof(float));
-        memset(gacts.dln2,         0, btc  * sizeof(float));
-        memset(gacts.dfch,         0, bt4c * sizeof(float));
-        memset(gacts.dfch_gelu,    0, bt4c * sizeof(float));
-        memset(gacts.dfcproj,      0, btc  * sizeof(float));
+        LayerWeights w  = slice_layer_weights(model->params, l, (size_t)C);
+        LayerWeights dw = slice_layer_weights(model->grads,  l, (size_t)C);
+        LayerActs    a  = slice_layer_acts(model->acts, l, bt, (size_t)C, bnh_tt);
 
-        /* Layer parameter & gradient pointers */
-        const float *ln1w     = params.ln1w     + (size_t)l * C;
-        const float *qkvw     = params.qkvw     + (size_t)l * (3 * C) * C;
-        const float *attprojw = params.attprojw + (size_t)l * C * C;
-        const float *ln2w     = params.ln2w     + (size_t)l * C;
-        const float *fcw      = params.fcw      + (size_t)l * (4 * C) * C;
-        const float *fcprojw  = params.fcprojw  + (size_t)l * C * (4 * C);
+        /* MLP backward */
+        residual_backward(g.dresidual2, g.dfcproj, g.dresidual3, (int)btc);
+        matmul_backward(g.dfch_gelu, dw.fcprojw, dw.fcprojb, g.dfcproj, a.fch_gelu, w.fcprojw, B, T, LLM_MLP_EXPANSION * C, C);
+        gelu_backward(g.dfch, a.fch, g.dfch_gelu, (int)(LLM_MLP_EXPANSION * btc));
+        matmul_backward(g.dln2, dw.fcw, dw.fcb, g.dfch, a.ln2, w.fcw, B, T, C, LLM_MLP_EXPANSION * C);
+        layernorm_backward(g.dresidual2, dw.ln2w, dw.ln2b, g.dln2, a.residual2, w.ln2w, a.ln2_mean, a.ln2_rstd, B, T, C);
 
-        float *dln1w     = grads.ln1w     + (size_t)l * C;
-        float *dln1b     = grads.ln1b     + (size_t)l * C;
-        float *dqkvw     = grads.qkvw     + (size_t)l * (3 * C) * C;
-        float *dqkvb     = grads.qkvb     + (size_t)l * (3 * C);
-        float *dattprojw = grads.attprojw + (size_t)l * C * C;
-        float *dattprojb = grads.attprojb + (size_t)l * C;
-        float *dln2w     = grads.ln2w     + (size_t)l * C;
-        float *dln2b     = grads.ln2b     + (size_t)l * C;
-        float *dfcw      = grads.fcw      + (size_t)l * (4 * C) * C;
-        float *dfcb      = grads.fcb      + (size_t)l * (4 * C);
-        float *dfcprojw  = grads.fcprojw  + (size_t)l * C * (4 * C);
-        float *dfcprojb  = grads.fcprojb  + (size_t)l * C;
+        /* Attention backward */
+        residual_backward(g.dresidual_in, g.dattproj, g.dresidual2, (int)btc);
+        matmul_backward(g.datty, dw.attprojw, dw.attprojb, g.dattproj, a.atty, w.attprojw, B, T, C, C);
+        attention_backward(g.dqkv, g.dpreatt, g.datt, g.datty, a.qkv, a.att, B, T, C, NH);
+        matmul_backward(g.dln1, dw.qkvw, dw.qkvb, g.dqkv, a.ln1, w.qkvw, B, T, C, LLM_QKV_FACTOR * C);
+        layernorm_backward(g.dresidual_in, dw.ln1w, dw.ln1b, g.dln1, res_in, w.ln1w, a.ln1_mean, a.ln1_rstd, B, T, C);
 
-        /* Saved forward activations for layer l */
-        const float *ln1       = acts.ln1       + (size_t)l * btc;
-        const float *ln1_mean  = acts.ln1_mean  + (size_t)l * bt;
-        const float *ln1_rstd  = acts.ln1_rstd  + (size_t)l * bt;
-        const float *qkv       = acts.qkv       + (size_t)l * bt3c;
-        const float *atty      = acts.atty      + (size_t)l * btc;
-        const float *att       = acts.att       + (size_t)l * bnh_tt;
-        const float *residual2 = acts.residual2 + (size_t)l * btc;
-        const float *ln2       = acts.ln2       + (size_t)l * btc;
-        const float *ln2_mean  = acts.ln2_mean  + (size_t)l * bt;
-        const float *ln2_rstd  = acts.ln2_rstd  + (size_t)l * bt;
-        const float *fch       = acts.fch       + (size_t)l * bt4c;
-        const float *fch_gelu  = acts.fch_gelu  + (size_t)l * bt4c;
-
-        /* MLP sub-block backward */
-        residual_backward(gacts.dresidual2, gacts.dfcproj, gacts.dresidual3, (int)btc);
-        matmul_backward(gacts.dfch_gelu, dfcprojw, dfcprojb,
-                        gacts.dfcproj, fch_gelu, fcprojw, B, T, 4 * C, C);
-        gelu_backward(gacts.dfch, fch, gacts.dfch_gelu, (int)bt4c);
-        matmul_backward(gacts.dln2, dfcw, dfcb,
-                        gacts.dfch, ln2, fcw, B, T, C, 4 * C);
-        layernorm_backward(gacts.dresidual2, dln2w, dln2b,
-                           gacts.dln2, residual2, ln2w, ln2_mean, ln2_rstd, B, T, C);
-
-        /* Attention sub-block backward */
-        residual_backward(gacts.dresidual_in, gacts.dattproj, gacts.dresidual2, (int)btc);
-        matmul_backward(gacts.datty, dattprojw, dattprojb,
-                        gacts.dattproj, atty, attprojw, B, T, C, C);
-        attention_backward(gacts.dqkv, gacts.dpreatt, gacts.datt,
-                           gacts.datty, qkv, att, B, T, C, NH);
-        matmul_backward(gacts.dln1, dqkvw, dqkvb,
-                        gacts.dqkv, ln1, qkvw, B, T, C, 3 * C);
-        layernorm_backward(gacts.dresidual_in, dln1w, dln1b,
-                           gacts.dln1, residual_in, ln1w, ln1_mean, ln1_rstd, B, T, C);
-
-        /* Hand gradient off as the incoming dresidual3 of layer l - 1 */
-        if (l > 0) {
-            memcpy(gacts.dresidual3, gacts.dresidual_in, btc * sizeof(float));
-        }
+        if (l > 0) memcpy(g.dresidual3, g.dresidual_in, btc * sizeof(float));
     }
 
-    /* 6. Backprop into token & position embeddings */
-    encoder_backward(grads.wte, grads.wpe, gacts.dresidual_in, model->inputs, B, T, C);
+    encoder_backward(model->grads.wte, model->grads.wpe, g.dresidual_in, model->inputs, B, T, C);
 }
 
 void gpt2_print_summary(const GPT2 *model) {
     const GPT2Config *c = &model->config;
-    double mb = (double)(model->num_parameters * sizeof(float)) / (1024.0 * 1024.0);
-    printf("Model Architecture (GPT-2):\n");
-    printf("  max_seq_len       : %d\n", c->max_seq_len);
-    printf("  vocab_size        : %d (padded: %d)\n", c->vocab_size, c->padded_vocab_size);
-    printf("  num_layers        : %d\n", c->num_layers);
-    printf("  num_heads         : %d (head_dim: %d)\n", c->num_heads, c->channels / c->num_heads);
-    printf("  channels          : %d\n", c->channels);
-    printf("  parameters        : %zu (%.2f MB FP32)\n", model->num_parameters, mb);
-    printf("  matmul backend    : %s\n", matmul_backend_name());
+    double mb = (double)(model->num_parameters * sizeof(float)) / LLM_BYTES_PER_MB;
+    printf("Model Architecture (GPT-2):\n"
+           "  max_seq_len       : %d\n"
+           "  vocab_size        : %d (padded: %d)\n"
+           "  num_layers        : %d\n"
+           "  num_heads         : %d (head_dim: %d)\n"
+           "  channels          : %d\n"
+           "  parameters        : %zu (%.2f MB FP32)\n"
+           "  matmul backend    : %s\n",
+           c->max_seq_len, c->vocab_size, c->padded_vocab_size,
+           c->num_layers, c->num_heads, c->channels / c->num_heads,
+           c->channels, model->num_parameters, mb, matmul_backend_name());
 }
 
 void gpt2_free(GPT2 *model) {

@@ -1,4 +1,5 @@
 #include "layers.h"
+#include "constants.h"
 #include <float.h>
 #include <math.h>
 #include <stddef.h>
@@ -58,7 +59,7 @@ void crossentropy_forward(float *losses, const float *probs, const int *targets,
             const float *probs_bt = probs + bt * Vp;
             int ix = targets[bt];
             float p = probs_bt[ix];
-            if (p < 1e-30f) p = 1e-30f; /* Guard against log(0) */
+            if (p < LLM_LOSS_PROB_EPS) p = LLM_LOSS_PROB_EPS; /* Guard against log(0) */
             losses[bt] = -logf(p);
         }
     }

@@ -5,29 +5,33 @@ Single source of truth for reading and writing:
   1. Model weights  (.bin) : magic 20240326, version 3 (FP32, 16 tensors)
   2. Tokenizer      (.bin) : magic 20240328, version 2 (uint8 len + bytes)
   3. Dataset shards (.bin) : magic 20240520, version 1 (uint16 token IDs)
-
-Zero external dependencies (pure Python 3 standard library).
 """
 
 from __future__ import annotations
 
 import array
+import json
 import os
 import struct
 import sys
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Iterable, Optional, Sequence, Tuple
 
-LLMC_MODEL_MAGIC = 20240326
-LLMC_MODEL_VERSION = 3
-
-LLMC_TOKENIZER_MAGIC = 20240328
-LLMC_TOKENIZER_VERSION = 2
-
-LLMC_DATA_MAGIC = 20240520
-LLMC_DATA_VERSION = 1
-
-HEADER_INTS = 256
+from constants import (
+    DEFAULT_MAX_SEQ_LEN,
+    DEFAULT_VOCAB_ALIGN,
+    HEADER_INTS,
+    INT32_BYTES,
+    LLMC_DATA_MAGIC,
+    LLMC_DATA_VERSION,
+    LLMC_MODEL_MAGIC,
+    LLMC_MODEL_VERSION,
+    LLMC_MODEL_VERSION_V1,
+    LLMC_TOKENIZER_MAGIC,
+    LLMC_TOKENIZER_VERSION,
+    MAX_TOKEN_BYTES,
+    UINT16_MAX,
+)
 
 
 @dataclass(frozen=True)
@@ -40,61 +44,59 @@ class GPT2Config:
     padded_vocab_size: int
 
     @staticmethod
-    def pad_vocab(vocab_size: int, align: int = 128) -> int:
-        if align <= 1:
-            return vocab_size
-        return ((vocab_size + align - 1) // align) * align
+    def pad_vocab(vocab_size: int, align: int = DEFAULT_VOCAB_ALIGN) -> int:
+        return vocab_size if align <= 1 else ((vocab_size + align - 1) // align) * align
 
     def total_parameters(self) -> int:
-        vp = self.padded_vocab_size
-        c = self.channels
-        t = self.max_seq_len
-        l = self.num_layers
+        vp, c, t, l = self.padded_vocab_size, self.channels, self.max_seq_len, self.num_layers
         return (
-            vp * c                  # wte
-            + t * c                 # wpe
-            + l * c                 # ln1w
-            + l * c                 # ln1b
-            + l * (3 * c) * c       # qkvw
-            + l * (3 * c)           # qkvb
-            + l * c * c             # attprojw
-            + l * c                 # attprojb
-            + l * c                 # ln2w
-            + l * c                 # ln2b
-            + l * (4 * c) * c       # fcw
-            + l * (4 * c)           # fcb
-            + l * c * (4 * c)       # fcprojw
-            + l * c                 # fcprojb
-            + c                     # lnfw
-            + c                     # lnfb
+            vp * c + t * c + 2 * c
+            + l * (12 * c * c + 13 * c)
         )
+
+    def summary(self) -> str:
+        return (
+            f"L={self.num_layers}, NH={self.num_heads}, C={self.channels}, "
+            f"V={self.vocab_size} (padded={self.padded_vocab_size}), maxT={self.max_seq_len}"
+        )
+
+
+def parse_hf_gpt2_config(config_path: str, vocab_align: int = DEFAULT_VOCAB_ALIGN) -> GPT2Config:
+    """Parse a HuggingFace GPT-2 config.json into GPT2Config."""
+    with open(config_path, "r", encoding="utf-8") as fp:
+        cfg = json.load(fp)
+    if cfg.get("model_type", "gpt2") != "gpt2":
+        print(f"[WARN]  config.json reports model_type='{cfg.get('model_type')}' (expected 'gpt2').")
+    vocab_size = int(cfg["vocab_size"])
+    return GPT2Config(
+        max_seq_len=int(cfg.get("n_positions") or cfg.get("n_ctx") or DEFAULT_MAX_SEQ_LEN),
+        vocab_size=vocab_size,
+        num_layers=int(cfg["n_layer"]),
+        num_heads=int(cfg["n_head"]),
+        channels=int(cfg["n_embd"]),
+        padded_vocab_size=GPT2Config.pad_vocab(vocab_size, vocab_align),
+    )
+
+
+def _le_f32_bytes_to_array(raw: bytes | bytearray) -> array.array:
+    arr = array.array("f")
+    arr.frombytes(raw)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr
 
 
 def bytes_to_f32_array(raw: bytes, dtype: str) -> array.array:
     """Convert raw little-endian bytes (F32, BF16, or F16) into an array('f')."""
     if dtype == "F32":
-        arr = array.array("f")
-        arr.frombytes(raw)
-        if sys.byteorder != "little":
-            arr.byteswap()
-        return arr
-
+        return _le_f32_bytes_to_array(raw)
     if dtype == "BF16":
-        # Fast C-level strided copy: BF16 bytes sit in the upper 16 bits of IEEE FP32.
         out = bytearray(len(raw) * 2)
         out[2::4] = raw[0::2]
         out[3::4] = raw[1::2]
-        arr = array.array("f")
-        arr.frombytes(out)
-        if sys.byteorder != "little":
-            arr.byteswap()
-        return arr
-
+        return _le_f32_bytes_to_array(out)
     if dtype == "F16":
-        count = len(raw) // 2
-        values = struct.unpack(f"<{count}e", raw)
-        return array.array("f", values)
-
+        return array.array("f", struct.unpack(f"<{len(raw) // 2}e", raw))
     raise ValueError(f"Unsupported tensor dtype '{dtype}' (supported: F32, BF16, F16)")
 
 
@@ -108,10 +110,7 @@ def f32_array_to_le_bytes(arr: array.array) -> bytes:
 
 
 def transpose_2d_f32(arr: array.array, rows: int, cols: int) -> array.array:
-    """
-    Fast pure-Python 2D float32 transpose: (rows, cols) -> (cols, rows).
-    Uses C-level strided slicing on array('f') so large GPT-2 matrices transpose in ms.
-    """
+    """Fast pure-Python 2D float32 transpose: (rows, cols) -> (cols, rows)."""
     if len(arr) != rows * cols:
         raise ValueError(f"Cannot transpose length {len(arr)} as ({rows}, {cols})")
     out = array.array("f", [0.0]) * (rows * cols)
@@ -126,10 +125,15 @@ def pad_2d_rows_f32(arr: array.array, rows: int, target_rows: int, cols: int) ->
         raise ValueError(f"target_rows ({target_rows}) < rows ({rows})")
     if target_rows == rows:
         return arr
-    pad_count = (target_rows - rows) * cols
     out = array.array("f", arr)
-    out.extend(array.array("f", [0.0]) * pad_count)
+    out.extend(array.array("f", [0.0]) * ((target_rows - rows) * cols))
     return out
+
+
+def _pack_header(fmt_char: str, *values: int) -> bytes:
+    header = [0] * HEADER_INTS
+    header[: len(values)] = values
+    return struct.pack(f"<{HEADER_INTS}{fmt_char}", *header)
 
 
 def _atomic_write(path: str, write_fn: Callable) -> None:
@@ -155,24 +159,12 @@ def write_llmc_model(
     get_tensor: Callable[[str], Tuple[array.array, Tuple[int, ...]]],
     transpose_conv1d: Optional[bool] = None,
 ) -> None:
-    """
-    Write a GPT-2 model into karpathy/llm.c v3 binary format (.bin).
+    """Write a GPT-2 model into karpathy/llm.c v3 binary format (.bin)."""
+    c, l, v, vp, max_t = (
+        config.channels, config.num_layers, config.vocab_size,
+        config.padded_vocab_size, config.max_seq_len,
+    )
 
-    `get_tensor(suffix)` resolves a tensor by its canonical GPT-2 suffix, e.g.:
-      - "wte.weight", "wpe.weight", "ln_f.weight", "ln_f.bias"
-      - "h.{i}.ln_1.weight", "h.{i}.attn.c_attn.weight", ...
-    and returns (float32_array, shape_tuple).
-
-    If `transpose_conv1d` is None, automatically detects HuggingFace Conv1D
-    orientation (C, 3*C) vs PyTorch nn.Linear orientation (3*C, C).
-    """
-    c = config.channels
-    l = config.num_layers
-    v = config.vocab_size
-    vp = config.padded_vocab_size
-    max_t = config.max_seq_len
-
-    # Auto-detect whether attention/MLP weights are stored in HF Conv1D (in, out) layout
     if transpose_conv1d is None:
         _, sample_shape = get_tensor("h.0.attn.c_attn.weight")
         if sample_shape == (c, 3 * c):
@@ -180,84 +172,45 @@ def write_llmc_model(
         elif sample_shape == (3 * c, c):
             transpose_conv1d = False
         else:
-            raise ValueError(
-                f"Unexpected h.0.attn.c_attn.weight shape {sample_shape} for channels={c}"
-            )
+            raise ValueError(f"Unexpected h.0.attn.c_attn.weight shape {sample_shape} for C={c}")
 
-    def fetch_1d(name: str, expected_len: int) -> array.array:
+    def fetch(name: str, expected: Tuple[int, ...], linear: bool = False) -> array.array:
         arr, shape = get_tensor(name)
-        if shape != (expected_len,):
-            raise ValueError(f"Tensor '{name}' has shape {shape}, expected ({expected_len},)")
-        return arr
-
-    def fetch_linear(name: str, out_dim: int, in_dim: int) -> array.array:
-        arr, shape = get_tensor(name)
-        if transpose_conv1d:
+        if linear and transpose_conv1d:
+            out_dim, in_dim = expected
             if shape != (in_dim, out_dim):
-                raise ValueError(
-                    f"Conv1D tensor '{name}' has shape {shape}, expected ({in_dim}, {out_dim})"
-                )
+                raise ValueError(f"Conv1D '{name}' shape {shape} != ({in_dim}, {out_dim})")
             return transpose_2d_f32(arr, in_dim, out_dim)
-        if shape != (out_dim, in_dim):
-            raise ValueError(
-                f"Linear tensor '{name}' has shape {shape}, expected ({out_dim}, {in_dim})"
-            )
+        if shape != expected:
+            raise ValueError(f"Tensor '{name}' shape {shape} != {expected}")
         return arr
+
+    # Exact ParameterTensors order for transformer blocks (indices 2..13)
+    layer_specs = (
+        ("ln_1.weight",        (c,),        False),
+        ("ln_1.bias",          (c,),        False),
+        ("attn.c_attn.weight", (3 * c, c),  True),
+        ("attn.c_attn.bias",   (3 * c,),    False),
+        ("attn.c_proj.weight", (c, c),      True),
+        ("attn.c_proj.bias",   (c,),        False),
+        ("ln_2.weight",        (c,),        False),
+        ("ln_2.bias",          (c,),        False),
+        ("mlp.c_fc.weight",    (4 * c, c),  True),
+        ("mlp.c_fc.bias",      (4 * c,),    False),
+        ("mlp.c_proj.weight",  (c, 4 * c),  True),
+        ("mlp.c_proj.bias",    (c,),        False),
+    )
 
     def _writer(fp) -> None:
-        header = [0] * HEADER_INTS
-        header[0] = LLMC_MODEL_MAGIC
-        header[1] = LLMC_MODEL_VERSION
-        header[2] = max_t
-        header[3] = v
-        header[4] = l
-        header[5] = config.num_heads
-        header[6] = c
-        header[7] = vp
-        fp.write(struct.pack(f"<{HEADER_INTS}i", *header))
-
-        # 0. wte: (V, C) padded to (Vp, C)
-        wte, wte_shape = get_tensor("wte.weight")
-        if wte_shape != (v, c):
-            raise ValueError(f"wte.weight has shape {wte_shape}, expected ({v}, {c})")
-        wte_padded = pad_2d_rows_f32(wte, v, vp, c)
-        fp.write(f32_array_to_le_bytes(wte_padded))
-
-        # 1. wpe: (maxT, C)
-        wpe, wpe_shape = get_tensor("wpe.weight")
-        if wpe_shape != (max_t, c):
-            raise ValueError(f"wpe.weight has shape {wpe_shape}, expected ({max_t}, {c})")
-        fp.write(f32_array_to_le_bytes(wpe))
-
-        # 2-13. Transformer block tensors in exact llm.c ParameterTensors order
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_1d(f"h.{i}.ln_1.weight", c)))
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_1d(f"h.{i}.ln_1.bias", c)))
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_linear(f"h.{i}.attn.c_attn.weight", 3 * c, c)))
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_1d(f"h.{i}.attn.c_attn.bias", 3 * c)))
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_linear(f"h.{i}.attn.c_proj.weight", c, c)))
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_1d(f"h.{i}.attn.c_proj.bias", c)))
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_1d(f"h.{i}.ln_2.weight", c)))
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_1d(f"h.{i}.ln_2.bias", c)))
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_linear(f"h.{i}.mlp.c_fc.weight", 4 * c, c)))
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_1d(f"h.{i}.mlp.c_fc.bias", 4 * c)))
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_linear(f"h.{i}.mlp.c_proj.weight", c, 4 * c)))
-        for i in range(l):
-            fp.write(f32_array_to_le_bytes(fetch_1d(f"h.{i}.mlp.c_proj.bias", c)))
-
-        # 14-15. Final LayerNorm
-        fp.write(f32_array_to_le_bytes(fetch_1d("ln_f.weight", c)))
-        fp.write(f32_array_to_le_bytes(fetch_1d("ln_f.bias", c)))
+        fp.write(_pack_header("i", LLMC_MODEL_MAGIC, LLMC_MODEL_VERSION,
+                              max_t, v, l, config.num_heads, c, vp))
+        fp.write(f32_array_to_le_bytes(pad_2d_rows_f32(fetch("wte.weight", (v, c)), v, vp, c)))
+        fp.write(f32_array_to_le_bytes(fetch("wpe.weight", (max_t, c))))
+        for suffix, shape, is_linear in layer_specs:
+            for i in range(l):
+                fp.write(f32_array_to_le_bytes(fetch(f"h.{i}.{suffix}", shape, linear=is_linear)))
+        fp.write(f32_array_to_le_bytes(fetch("ln_f.weight", (c,))))
+        fp.write(f32_array_to_le_bytes(fetch("ln_f.bias", (c,))))
 
     _atomic_write(output_path, _writer)
 
@@ -265,40 +218,29 @@ def write_llmc_model(
 def read_llmc_model_header(path: str) -> GPT2Config:
     """Validate and read the header of a karpathy/llm.c .bin model file."""
     with open(path, "rb") as fp:
-        raw = fp.read(HEADER_INTS * 4)
-    if len(raw) != HEADER_INTS * 4:
+        raw = fp.read(HEADER_INTS * INT32_BYTES)
+    if len(raw) != HEADER_INTS * INT32_BYTES:
         raise ValueError(f"File '{path}' is too small to be an llm.c model.")
-    header = struct.unpack(f"<{HEADER_INTS}i", raw)
-    if header[0] != LLMC_MODEL_MAGIC:
-        raise ValueError(f"Bad magic in '{path}': got {header[0]}, expected {LLMC_MODEL_MAGIC}")
-    version = header[1]
-    if version not in (1, LLMC_MODEL_VERSION):
-        raise ValueError(f"Unsupported llm.c model version {version} in '{path}'")
-    vp = header[7] if version == 3 else header[3]
+    h = struct.unpack(f"<{HEADER_INTS}i", raw)
+    if h[0] != LLMC_MODEL_MAGIC:
+        raise ValueError(f"Bad magic in '{path}': got {h[0]}, expected {LLMC_MODEL_MAGIC}")
+    if h[1] not in (LLMC_MODEL_VERSION_V1, LLMC_MODEL_VERSION):
+        raise ValueError(f"Unsupported llm.c model version {h[1]} in '{path}'")
     return GPT2Config(
-        max_seq_len=header[2],
-        vocab_size=header[3],
-        num_layers=header[4],
-        num_heads=header[5],
-        channels=header[6],
-        padded_vocab_size=vp,
+        max_seq_len=h[2], vocab_size=h[3], num_layers=h[4],
+        num_heads=h[5], channels=h[6],
+        padded_vocab_size=h[7] if h[1] == LLMC_MODEL_VERSION else h[3],
     )
 
 
 def write_llmc_tokenizer(output_path: str, token_bytes: Sequence[bytes], eot_token: int) -> None:
     """Write a karpathy/llm.c v2 tokenizer.bin file."""
-    n = len(token_bytes)
-
     def _writer(fp) -> None:
-        header = [0] * HEADER_INTS
-        header[0] = LLMC_TOKENIZER_MAGIC
-        header[1] = LLMC_TOKENIZER_VERSION
-        header[2] = n
-        header[3] = eot_token
-        fp.write(struct.pack(f"<{HEADER_INTS}I", *header))
+        fp.write(_pack_header("I", LLMC_TOKENIZER_MAGIC, LLMC_TOKENIZER_VERSION,
+                              len(token_bytes), eot_token))
         for idx, piece in enumerate(token_bytes):
-            if len(piece) >= 256:
-                raise ValueError(f"Token {idx} exceeds 255 bytes (len={len(piece)})")
+            if len(piece) > MAX_TOKEN_BYTES:
+                raise ValueError(f"Token {idx} exceeds {MAX_TOKEN_BYTES} bytes (len={len(piece)})")
             fp.write(struct.pack("<B", len(piece)))
             fp.write(piece)
 
@@ -309,20 +251,15 @@ def write_llmc_dataset(output_path: str, token_ids: Iterable[int]) -> int:
     """Write token IDs into a karpathy/llm.c v1 uint16 dataset shard (.bin)."""
     tokens = array.array("H")
     for tid in token_ids:
-        if tid < 0 or tid > 65535:
-            raise ValueError(f"Token ID {tid} out of uint16 range [0, 65535]")
+        if tid < 0 or tid > UINT16_MAX:
+            raise ValueError(f"Token ID {tid} out of uint16 range [0, {UINT16_MAX}]")
         tokens.append(tid)
     if sys.byteorder != "little":
         tokens.byteswap()
-    count = len(tokens)
 
     def _writer(fp) -> None:
-        header = [0] * HEADER_INTS
-        header[0] = LLMC_DATA_MAGIC
-        header[1] = LLMC_DATA_VERSION
-        header[2] = count
-        fp.write(struct.pack(f"<{HEADER_INTS}i", *header))
+        fp.write(_pack_header("i", LLMC_DATA_MAGIC, LLMC_DATA_VERSION, len(tokens)))
         fp.write(tokens.tobytes())
 
     _atomic_write(output_path, _writer)
-    return count
+    return len(tokens)

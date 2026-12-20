@@ -1,4 +1,5 @@
 #include "layers.h"
+#include "constants.h"
 #include <math.h>
 #include <stddef.h>
 
@@ -15,8 +16,6 @@
  *   mean, rstd      : (B, T)    saved for backward pass
  *   weight, bias    : (C)
  */
-
-static const float LAYERNORM_EPS = 1e-5f;
 
 void layernorm_forward(float *out, float *mean, float *rstd,
                        const float *inp, const float *weight, const float *bias,
@@ -43,7 +42,7 @@ void layernorm_forward(float *out, float *mean, float *rstd,
             v /= (float)C;
 
             /* 3. Compute reciprocal standard deviation */
-            float s = 1.0f / sqrtf(v + LAYERNORM_EPS);
+            float s = 1.0f / sqrtf(v + LLM_LAYERNORM_EPS);
 
             /* 4. Normalize, scale, and shift */
             for (int i = 0; i < C; i++) {

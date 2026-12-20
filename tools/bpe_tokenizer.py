@@ -16,6 +16,12 @@ import os
 import re
 from typing import Dict, List, Optional, Tuple
 
+from constants import (
+    BYTE_EOT_TOKEN,
+    BYTE_VOCAB_SIZE,
+    GPT2_DEFAULT_EOT_ID,
+    GPT2_EOT_TOKEN_STR,
+)
 from llmc_format import write_llmc_tokenizer
 
 
@@ -53,17 +59,17 @@ class ByteTokenizer:
     """
 
     def __init__(self) -> None:
-        self.vocab_size = 256
-        self.eot_token = 0  # NUL byte used as end-of-text delimiter
+        self.vocab_size = BYTE_VOCAB_SIZE
+        self.eot_token = BYTE_EOT_TOKEN
 
     def encode(self, text: str) -> List[int]:
         return list(text.encode("utf-8"))
 
     def decode(self, ids: List[int]) -> str:
-        return bytes(i for i in ids if 0 <= i < 256).decode("utf-8", errors="replace")
+        return bytes(i for i in ids if 0 <= i < BYTE_VOCAB_SIZE).decode("utf-8", errors="replace")
 
     def export_llmc(self, output_path: str) -> None:
-        token_bytes = [bytes([i]) for i in range(256)]
+        token_bytes = [bytes([i]) for i in range(BYTE_VOCAB_SIZE)]
         write_llmc_tokenizer(output_path, token_bytes, self.eot_token)
 
 
@@ -74,7 +80,7 @@ class GPT2BPETokenizer:
         self,
         encoder: Dict[str, int],
         bpe_merges: List[Tuple[str, str]],
-        eot_token: int = 50256,
+        eot_token: int = GPT2_DEFAULT_EOT_ID,
     ) -> None:
         self.encoder = encoder
         self.decoder = {v: k for k, v in encoder.items()}
@@ -114,7 +120,7 @@ class GPT2BPETokenizer:
                 parts = line.split()
                 if len(parts) == 2:
                     merges.append((parts[0], parts[1]))
-        eot = encoder.get("<|endoftext|>", len(encoder) - 1)
+        eot = encoder.get(GPT2_EOT_TOKEN_STR, len(encoder) - 1)
         return cls(encoder, merges, eot_token=eot)
 
     @classmethod
@@ -133,7 +139,7 @@ class GPT2BPETokenizer:
                     merges.append((parts[0], parts[1]))
             elif isinstance(entry, list) and len(entry) == 2:
                 merges.append((entry[0], entry[1]))
-        eot = encoder.get("<|endoftext|>", len(encoder) - 1)
+        eot = encoder.get(GPT2_EOT_TOKEN_STR, len(encoder) - 1)
         return cls(encoder, merges, eot_token=eot)
 
     def _bpe(self, token: str) -> Tuple[str, ...]:
@@ -189,8 +195,8 @@ class GPT2BPETokenizer:
 
     def token_id_to_bytes(self, token_id: int) -> bytes:
         piece = self.decoder.get(token_id, "")
-        if piece == "<|endoftext|>":
-            return b"<|endoftext|>"
+        if piece == GPT2_EOT_TOKEN_STR:
+            return GPT2_EOT_TOKEN_STR.encode("utf-8")
         # Standard BPE tokens map every unicode char back to its original byte
         if all(ch in self.byte_decoder for ch in piece):
             return bytes(self.byte_decoder[ch] for ch in piece)
@@ -204,3 +210,15 @@ class GPT2BPETokenizer:
         max_id = max(self.decoder.keys())
         token_bytes = [self.token_id_to_bytes(i) for i in range(max_id + 1)]
         write_llmc_tokenizer(output_path, token_bytes, self.eot_token)
+
+
+def export_tokenizer_if_present(source_dir: str, out_path: str) -> bool:
+    """Export HuggingFace GPT-2 tokenizer files from `source_dir` to `out_path` if available."""
+    try:
+        tok = GPT2BPETokenizer.from_dir(source_dir)
+    except FileNotFoundError:
+        print("[INFO]  No HuggingFace tokenizer files found; skipped tokenizer.bin.")
+        return False
+    tok.export_llmc(out_path)
+    print(f"[OK]    Wrote {out_path} (vocab={tok.vocab_size}, eot={tok.eot_token})")
+    return True

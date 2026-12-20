@@ -21,6 +21,12 @@ import os
 import struct
 from typing import Dict, List, Tuple
 
+from constants import (
+    GPT2_KEY_PREFIXES,
+    SAFETENSORS_HEADER_LEN_BYTES,
+    SAFETENSORS_INDEX_FILE,
+    SAFETENSORS_SINGLE_FILE,
+)
 from llmc_format import bytes_to_f32_array
 
 
@@ -38,8 +44,8 @@ class SafetensorsReader:
     def from_path(cls, path: str) -> "SafetensorsReader":
         """Open a single .safetensors file, index.json, or directory containing them."""
         if os.path.isdir(path):
-            index_file = os.path.join(path, "model.safetensors.index.json")
-            single_file = os.path.join(path, "model.safetensors")
+            index_file = os.path.join(path, SAFETENSORS_INDEX_FILE)
+            single_file = os.path.join(path, SAFETENSORS_SINGLE_FILE)
             if os.path.isfile(index_file):
                 path = index_file
             elif os.path.isfile(single_file):
@@ -65,14 +71,14 @@ class SafetensorsReader:
 
     def _register_file(self, path: str) -> None:
         with open(path, "rb") as fp:
-            header_len_raw = fp.read(8)
-            if len(header_len_raw) != 8:
+            header_len_raw = fp.read(SAFETENSORS_HEADER_LEN_BYTES)
+            if len(header_len_raw) != SAFETENSORS_HEADER_LEN_BYTES:
                 raise ValueError(f"Invalid safetensors file (too short): {path}")
             (header_len,) = struct.unpack("<Q", header_len_raw)
             header_json = fp.read(header_len).decode("utf-8")
             header = json.loads(header_json)
 
-        data_base = 8 + header_len
+        data_base = SAFETENSORS_HEADER_LEN_BYTES + header_len
         for name, meta in header.items():
             if name == "__metadata__":
                 continue
@@ -92,12 +98,8 @@ class SafetensorsReader:
         Resolve canonical GPT-2 tensor suffix whether stored with or without the
         `transformer.` prefix (HuggingFace GPT-2 repos use both conventions).
         """
-        candidates = (
-            suffix,
-            f"transformer.{suffix}",
-            f"model.{suffix}",
-        )
-        for cand in candidates:
+        for prefix in GPT2_KEY_PREFIXES:
+            cand = f"{prefix}{suffix}"
             if cand in self._index:
                 return cand
         raise KeyError(
