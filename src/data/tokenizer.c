@@ -2,27 +2,28 @@
 #include "utils.h"
 
 #include <ctype.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /*
- * llm.c Binary Tokenizer Reader
+ * Binary Tokenizer Reader (compatible with karpathy/llm.c `tokenizer.bin`)
  *
- * Parses the exact `tokenizer.bin` format from karpathy/llm.c:
- *   - Header: 256 x uint32_t
- *       header[0] = 20240328 (magic)
- *       header[1] = 1 or 2 (version; version 2 adds header[3] = eot_token)
- *       header[2] = vocab_size
- *       header[3] = eot_token (version 2)
- *   - Body: for each token 0..vocab_size-1:
- *       uint8_t length
- *       char    bytes[length]
+ * File layout:
+ *   Header: 256 x uint32_t
+ *     [0] magic      = 20240328 (LLMC_TOKENIZER_MAGIC)
+ *     [1] version    = 1 or 2
+ *     [2] vocab_size = number of tokens
+ *     [3] eot_token  = end-of-text ID (version 2 only; v1 defaults to 50256 or 0)
+ *   Body: for each token 0..vocab_size-1:
+ *     uint8_t length
+ *     char    bytes[length]  (raw UTF-8 / byte piece, not null-terminated on disk)
  */
 
 int tokenizer_init(Tokenizer *tok, const char *filename) {
+    if (!tok) return -1;
     memset(tok, 0, sizeof(Tokenizer));
     tok->eot_token = -1;
+    if (!filename || !filename[0]) return -1;
 
     FILE *fp = fopen(filename, "rb");
     if (!fp) {
@@ -30,120 +31,77 @@ int tokenizer_init(Tokenizer *tok, const char *filename) {
         return -1;
     }
 
-    uint32_t header[LLM_HEADER_INTS];
-    if (fread(header, sizeof(uint32_t), LLM_HEADER_INTS, fp) != LLM_HEADER_INTS) {
-        fprintf(stderr, "[ERROR] Truncated tokenizer header in '%s'.\n", filename);
+    uint32_t h[LLM_HEADER_INTS];
+    if (fread(h, sizeof(uint32_t), LLM_HEADER_INTS, fp) != LLM_HEADER_INTS ||
+        h[HDR_MAGIC] != LLMC_TOKENIZER_MAGIC ||
+        h[HDR_TOK_VOCAB_SIZE] == 0 || h[HDR_TOK_VOCAB_SIZE] > LLM_MAX_ALLOWED_VOCAB ||
+        (h[HDR_VERSION] != LLMC_TOKENIZER_VERSION_V1 && h[HDR_VERSION] != LLMC_TOKENIZER_VERSION_V2)) {
+        fprintf(stderr, "[ERROR] Invalid tokenizer header in '%s'.\n", filename);
         fclose(fp);
         return -1;
     }
 
-    if (header[HDR_MAGIC] != LLMC_TOKENIZER_MAGIC) {
-        fprintf(stderr, "[ERROR] Bad magic in tokenizer '%s' (got %u, expected %u).\n",
-                filename, header[HDR_MAGIC], (unsigned)LLMC_TOKENIZER_MAGIC);
-        fclose(fp);
-        return -1;
-    }
-
-    uint32_t version = header[HDR_VERSION];
-    tok->vocab_size = header[HDR_TOK_VOCAB_SIZE];
-    if (tok->vocab_size == 0 || tok->vocab_size > LLM_MAX_ALLOWED_VOCAB) {
-        fprintf(stderr, "[ERROR] Invalid tokenizer vocab_size %u in '%s'.\n",
-                tok->vocab_size, filename);
-        fclose(fp);
-        return -1;
-    }
-    if (version == LLMC_TOKENIZER_VERSION_V1) {
+    tok->vocab_size = h[HDR_TOK_VOCAB_SIZE];
+    if (h[HDR_VERSION] == LLMC_TOKENIZER_VERSION_V1) {
         tok->eot_token = (tok->vocab_size > LLMC_GPT2_EOT_TOKEN) ? LLMC_GPT2_EOT_TOKEN : 0;
-    } else if (version == LLMC_TOKENIZER_VERSION_V2) {
-        tok->eot_token = (int)header[HDR_TOK_EOT_TOKEN];
-    } else {
-        fprintf(stderr, "[ERROR] Unsupported tokenizer version %u in '%s'.\n", version, filename);
-        fclose(fp);
-        return -1;
+    } else if (h[HDR_TOK_EOT_TOKEN] < tok->vocab_size) {
+        tok->eot_token = (int)h[HDR_TOK_EOT_TOKEN];
     }
 
     tok->token_table   = (char **)CALLOC_CHECK(tok->vocab_size, sizeof(char *));
     tok->token_lengths = (int *)CALLOC_CHECK(tok->vocab_size, sizeof(int));
-
     for (uint32_t i = 0; i < tok->vocab_size; i++) {
-        uint8_t length = 0;
-        if (fread(&length, sizeof(uint8_t), 1, fp) != 1) {
-            fprintf(stderr, "[ERROR] Unexpected EOF reading token %u in '%s'.\n", i, filename);
+        uint8_t len = 0;
+        if (fread(&len, 1, 1, fp) != 1) { fclose(fp); tokenizer_free(tok); return -1; }
+        tok->token_lengths[i] = (int)len;
+        tok->token_table[i] = (char *)MALLOC_CHECK((size_t)len + 1);
+        if (len > 0 && fread(tok->token_table[i], 1, len, fp) != len) {
             fclose(fp);
             tokenizer_free(tok);
             return -1;
         }
-        tok->token_lengths[i] = (int)length;
-        tok->token_table[i] = (char *)MALLOC_CHECK((size_t)length + 1);
-        if (length > 0) {
-            if (fread(tok->token_table[i], 1, length, fp) != length) {
-                fprintf(stderr, "[ERROR] Unexpected EOF reading token bytes %u.\n", i);
-                fclose(fp);
-                tokenizer_free(tok);
-                return -1;
-            }
-        }
-        tok->token_table[i][length] = '\0';
+        tok->token_table[i][len] = '\0';
     }
-
     fclose(fp);
     tok->init_ok = 1;
     return 0;
 }
 
 const char *tokenizer_decode(const Tokenizer *tok, uint32_t token_id) {
-    if (!tok || !tok->init_ok) return NULL;
-    if (token_id >= tok->vocab_size) return NULL;
-    return tok->token_table[token_id];
+    return (tok && tok->init_ok && token_id < tok->vocab_size) ? tok->token_table[token_id] : NULL;
 }
 
 int tokenizer_encode_greedy(const Tokenizer *tok, const char *text,
                             int *out_tokens, int max_tokens) {
-    if (!tok || !tok->init_ok || !text || !out_tokens || max_tokens <= 0) {
-        return 0;
-    }
-
+    if (!tok || !tok->init_ok || !text || !out_tokens || max_tokens <= 0) return 0;
     int count = 0;
-    size_t pos = 0;
-    size_t text_len = strlen(text);
-
+    size_t pos = 0, text_len = strlen(text);
     while (pos < text_len && count < max_tokens) {
-        int best_id = -1;
-        int best_len = 0;
-        size_t remaining = text_len - pos;
-
-        /* Find the longest vocabulary token matching text[pos...] */
+        int best_id = -1, best_len = 0;
+        size_t rem = text_len - pos;
         for (uint32_t i = 0; i < tok->vocab_size; i++) {
             int len = tok->token_lengths[i];
-            if (len <= best_len || (size_t)len > remaining) {
-                continue;
-            }
-            if (memcmp(text + pos, tok->token_table[i], (size_t)len) == 0) {
+            if (len > best_len && (size_t)len <= rem &&
+                memcmp(text + pos, tok->token_table[i], (size_t)len) == 0) {
                 best_len = len;
                 best_id = (int)i;
             }
         }
-
         if (best_id >= 0) {
             out_tokens[count++] = best_id;
             pos += (size_t)best_len;
         } else {
-            /* Skip unknown byte if tokenizer lacks full byte fallback */
             pos++;
         }
     }
-
     return count;
 }
 
 void tokenizer_safe_print(const char *piece) {
-    if (!piece || piece[0] == '\0') return;
-    /* Filter single non-printable control characters (same safeguard as llm.c) */
-    if (piece[1] == '\0') {
-        unsigned char byte_val = (unsigned char)piece[0];
-        if (!(isprint(byte_val) || isspace(byte_val))) {
-            return;
-        }
+    if (!piece || !piece[0]) return;
+    if (!piece[1]) {
+        unsigned char b = (unsigned char)piece[0];
+        if (!(isprint(b) || isspace(b))) return;
     }
     printf("%s", piece);
     fflush(stdout);
@@ -152,9 +110,7 @@ void tokenizer_safe_print(const char *piece) {
 void tokenizer_free(Tokenizer *tok) {
     if (!tok) return;
     if (tok->token_table) {
-        for (uint32_t i = 0; i < tok->vocab_size; i++) {
-            free(tok->token_table[i]);
-        }
+        for (uint32_t i = 0; i < tok->vocab_size; i++) free(tok->token_table[i]);
         free(tok->token_table);
     }
     free(tok->token_lengths);

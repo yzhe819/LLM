@@ -29,10 +29,10 @@ void *llm_calloc_check(size_t count, size_t size, const char *file, int line) {
 }
 
 FILE *llm_fopen_check(const char *path, const char *mode, const char *file, int line) {
-    FILE *fp = fopen(path, mode);
+    FILE *fp = path ? fopen(path, mode) : NULL;
     if (!fp) {
         fprintf(stderr, "[ERROR] fopen('%s', '%s') failed at %s:%d: %s\n",
-                path, mode, file, line, strerror(errno));
+                path ? path : "(null)", mode, file, line, strerror(errno));
         exit(EXIT_FAILURE);
     }
     return fp;
@@ -64,37 +64,31 @@ void llm_fseek_check(FILE *fp, off_t offset, int whence, const char *file, int l
 }
 
 int llm_parse_int(const char *s, int *out) {
-    if (!s || s[0] == '\0' || !out) return -1;
+    if (!s || !s[0] || !out) return -1;
     errno = 0;
     char *end = NULL;
     long val = strtol(s, &end, LLM_PARSE_BASE_DEC);
-    if (errno == ERANGE || end == s || *end != '\0' || val < INT_MIN || val > INT_MAX) {
-        return -1;
-    }
+    if (errno == ERANGE || end == s || *end != '\0' || val < INT_MIN || val > INT_MAX) return -1;
     *out = (int)val;
     return 0;
 }
 
 int llm_parse_float(const char *s, float *out) {
-    if (!s || s[0] == '\0' || !out) return -1;
+    if (!s || !s[0] || !out) return -1;
     errno = 0;
     char *end = NULL;
     float val = strtof(s, &end);
-    if (errno == ERANGE || end == s || *end != '\0' || !isfinite(val)) {
-        return -1;
-    }
+    if (errno == ERANGE || end == s || *end != '\0' || !isfinite(val)) return -1;
     *out = val;
     return 0;
 }
 
 int llm_parse_u64(const char *s, uint64_t *out) {
-    if (!s || s[0] == '\0' || s[0] == '-' || !out) return -1;
+    if (!s || !s[0] || s[0] == '-' || !out) return -1;
     errno = 0;
     char *end = NULL;
     unsigned long long val = strtoull(s, &end, LLM_PARSE_BASE_DEC);
-    if (errno == ERANGE || end == s || *end != '\0') {
-        return -1;
-    }
+    if (errno == ERANGE || end == s || *end != '\0') return -1;
     *out = (uint64_t)val;
     return 0;
 }
@@ -108,28 +102,23 @@ int llm_copy_str(char *dst, size_t dst_size, const char *src) {
 }
 
 int llm_file_exists(const char *path) {
-    if (!path || path[0] == '\0') return 0;
     struct stat st;
-    return (stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+    return (path && path[0] && stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
 }
 
 static int mkdir_if_missing(const char *dir) {
-    return (mkdir(dir, LLM_DIR_PERMS) == 0 || errno == EEXIST) ? 0 : -1;
+    if (mkdir(dir, LLM_DIR_PERMS) == 0) return 0;
+    struct stat st;
+    return (errno == EEXIST && stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
 }
 
 int llm_ensure_parent_dir(const char *path) {
-    if (!path || path[0] == '\0') return -1;
-
     char buf[LLM_MAX_PATH_LEN];
-    size_t len = strlen(path);
-    if (len >= sizeof(buf)) return -1;
-    memcpy(buf, path, len + 1);
-
+    if (!path || !path[0] || llm_copy_str(buf, sizeof(buf), path) != 0) return -1;
     char *slash = strrchr(buf, '/');
     if (!slash || slash == buf) return 0;
     *slash = '\0';
-
-    for (char *p = buf + 1; *p != '\0'; p++) {
+    for (char *p = buf + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
             if (mkdir_if_missing(buf) != 0) return -1;
@@ -146,7 +135,6 @@ double llm_time_sec(void) {
 }
 
 uint32_t llm_rand_u32(uint64_t *state) {
-    /* xorshift64* — identical to karpathy/llm.c */
     uint64_t x = (*state != 0) ? *state : LLM_RNG_FALLBACK_SEED;
     x ^= x >> LLM_RNG_SHIFT_1;
     x ^= x << LLM_RNG_SHIFT_2;
@@ -161,6 +149,5 @@ float llm_rand_f32(uint64_t *state) {
 
 float llm_rand_normal(uint64_t *state) {
     float u1 = fmaxf(llm_rand_f32(state), LLM_RNG_BOX_MULLER_EPS);
-    float u2 = llm_rand_f32(state);
-    return sqrtf(-2.0f * logf(u1)) * cosf((float)(2.0 * LLM_PI) * u2);
+    return sqrtf(-2.0f * logf(u1)) * cosf((float)(2.0 * LLM_PI) * llm_rand_f32(state));
 }

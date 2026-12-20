@@ -10,9 +10,17 @@
 /*
  * Multi-Shard Streaming Binary Token DataLoader
  *
- * Compatible with karpathy/llm.c v1 shards (magic 20240520) and raw uint16
- * files. Supports wildcard glob patterns (e.g. "data/train_*.bin") and
- * deterministic Fisher-Yates epoch shuffling with exact checkpoint resume.
+ * Shard file layout (compatible with karpathy/llm.c v1 shards, or raw uint16 stream):
+ *   Optional header (if header[0] == 20240520): 256 x int32_t
+ *     [0] magic      = 20240520 (LLMC_DATA_MAGIC)
+ *     [1] version    = 1
+ *     [2] num_tokens = number of uint16 token IDs that follow
+ *   Body: uint16_t tokens[num_tokens]
+ *
+ * Each batch reads (B * T + 1) consecutive uint16 tokens:
+ *   inputs[i] = tokens[i], targets[i] = tokens[i + 1].
+ * Supports wildcard globs ("data/train_*.bin") and deterministic Fisher-Yates
+ * per-epoch shuffling with exact checkpoint cursor restore.
  */
 
 static int inspect_shard(const char *path, size_t batch_tokens, DataShard *out) {
@@ -21,268 +29,208 @@ static int inspect_shard(const char *path, size_t batch_tokens, DataShard *out) 
         fprintf(stderr, "[ERROR] Could not open dataset file '%s'.\n", path);
         return -1;
     }
-
     if (fseeko(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
-    off_t file_bytes_signed = ftello(fp);
-    if (file_bytes_signed <= 0) {
+    off_t fsize_signed = ftello(fp);
+    if (fsize_signed <= 0 || fseeko(fp, 0, SEEK_SET) != 0) {
         fprintf(stderr, "[ERROR] Dataset file '%s' is empty.\n", path);
         fclose(fp);
         return -1;
     }
-    size_t file_bytes = (size_t)file_bytes_signed;
-    if (fseeko(fp, 0, SEEK_SET) != 0) { fclose(fp); return -1; }
+    size_t fbytes = (size_t)fsize_signed;
+    size_t data_offset = 0, num_tokens = fbytes / sizeof(uint16_t);
 
-    /* Default to raw uint16 stream unless a valid llm.c shard header is present */
-    size_t data_offset = 0;
-    size_t num_tokens  = file_bytes / sizeof(uint16_t);
-
-    if (file_bytes >= LLM_HEADER_INTS * sizeof(int32_t)) {
-        int32_t header[LLM_HEADER_INTS];
-        if (fread(header, sizeof(int32_t), LLM_HEADER_INTS, fp) == LLM_HEADER_INTS &&
-            header[HDR_MAGIC] == LLMC_DATA_MAGIC) {
-            if (header[HDR_VERSION] != LLMC_DATA_VERSION) {
-                fprintf(stderr, "[ERROR] Unsupported dataset version %d in '%s' (expected %d).\n",
-                        header[HDR_VERSION], path, LLMC_DATA_VERSION);
-                fclose(fp);
-                return -1;
-            }
-            if (header[HDR_DATA_NUM_TOKENS] <= 0) {
-                fprintf(stderr, "[ERROR] Invalid token count %d in '%s'.\n",
-                        header[HDR_DATA_NUM_TOKENS], path);
+    if (fbytes >= LLM_HEADER_INTS * sizeof(int32_t)) {
+        int32_t h[LLM_HEADER_INTS];
+        if (fread(h, sizeof(int32_t), LLM_HEADER_INTS, fp) == LLM_HEADER_INTS &&
+            h[HDR_MAGIC] == LLMC_DATA_MAGIC) {
+            size_t avail = (fbytes - LLM_HEADER_INTS * sizeof(int32_t)) / sizeof(uint16_t);
+            if (h[HDR_VERSION] != LLMC_DATA_VERSION || h[HDR_DATA_NUM_TOKENS] <= 0 ||
+                (size_t)h[HDR_DATA_NUM_TOKENS] > avail) {
+                fprintf(stderr, "[ERROR] Invalid or truncated dataset shard '%s'.\n", path);
                 fclose(fp);
                 return -1;
             }
             data_offset = LLM_HEADER_INTS * sizeof(int32_t);
-            num_tokens  = (size_t)header[HDR_DATA_NUM_TOKENS];
-            size_t avail = (file_bytes - data_offset) / sizeof(uint16_t);
-            if (num_tokens > avail) {
-                fprintf(stderr, "[ERROR] Dataset '%s' truncated (%zu claimed, %zu available).\n",
-                        path, num_tokens, avail);
-                fclose(fp);
-                return -1;
-            }
+            num_tokens = (size_t)h[HDR_DATA_NUM_TOKENS];
         }
     }
     fclose(fp);
 
     if (num_tokens < batch_tokens + 1) {
-        fprintf(stderr, "[ERROR] Dataset '%s' has %zu tokens, need at least B*T + 1 = %zu.\n",
+        fprintf(stderr, "[ERROR] Dataset '%s' has %zu tokens, need >= %zu.\n",
                 path, num_tokens, batch_tokens + 1);
         return -1;
     }
-
-    size_t path_len = strlen(path) + 1;
-    out->path = (char *)MALLOC_CHECK(path_len);
-    memcpy(out->path, path, path_len);
+    size_t plen = strlen(path) + 1;
+    out->path = (char *)MALLOC_CHECK(plen);
+    memcpy(out->path, path, plen);
     out->data_offset = data_offset;
     out->num_tokens  = num_tokens;
     out->num_batches = (num_tokens - 1) / batch_tokens;
     return 0;
 }
 
-static void open_shard(DataLoader *loader, size_t shard_idx) {
-    if (loader->file && loader->current_shard == shard_idx) return;
-    if (loader->file) fclose(loader->file);
-    loader->file          = FOPEN_CHECK(loader->shards[shard_idx].path, "rb");
-    loader->current_shard = shard_idx;
-    loader->data_offset   = loader->shards[shard_idx].data_offset;
+static void open_shard(DataLoader *dl, size_t idx) {
+    if (dl->file && dl->current_shard == idx) return;
+    if (dl->file) fclose(dl->file);
+    dl->file          = FOPEN_CHECK(dl->shards[idx].path, "rb");
+    dl->current_shard = idx;
+    dl->data_offset   = dl->shards[idx].data_offset;
 }
 
-static void rebuild_shuffle_order(DataLoader *loader, size_t epoch) {
-    size_t n = loader->num_batches;
-    for (size_t i = 0; i < n; i++) loader->batch_order[i] = i;
-
-    uint64_t rng = loader->shuffle_seed ^ ((uint64_t)epoch * LLM_RNG_FALLBACK_SEED);
+static void rebuild_shuffle_order(DataLoader *dl, size_t epoch) {
+    size_t n = dl->num_batches;
+    for (size_t i = 0; i < n; i++) dl->batch_order[i] = i;
+    uint64_t rng = dl->shuffle_seed ^ ((uint64_t)epoch * LLM_RNG_FALLBACK_SEED);
     for (size_t i = n; i > 1; i--) {
-        size_t j = (size_t)(llm_rand_u32(&rng) % (uint32_t)i);
-        size_t tmp = loader->batch_order[i - 1];
-        loader->batch_order[i - 1] = loader->batch_order[j];
-        loader->batch_order[j]     = tmp;
+        uint64_t r64 = ((uint64_t)llm_rand_u32(&rng) << LLM_RNG_OUT_SHIFT) | llm_rand_u32(&rng);
+        size_t j = (size_t)(r64 % i);
+        size_t tmp = dl->batch_order[i - 1];
+        dl->batch_order[i - 1] = dl->batch_order[j];
+        dl->batch_order[j] = tmp;
     }
-    loader->current_epoch = epoch;
+    dl->current_epoch = epoch;
 }
 
-static void locate_batch(const DataLoader *loader, size_t global_batch,
-                         size_t *out_shard, size_t *out_local_batch) {
-    size_t rem = global_batch;
-    for (size_t s = 0; s < loader->num_shards; s++) {
-        if (rem < loader->shards[s].num_batches) {
-            *out_shard       = s;
-            *out_local_batch = rem;
-            return;
-        }
-        rem -= loader->shards[s].num_batches;
-    }
-    *out_shard       = 0;
-    *out_local_batch = 0;
-}
-
-static void read_tokens_into_batch(DataLoader *loader, size_t shard_idx, size_t local_token_pos) {
-    size_t batch_tokens = (size_t)loader->batch_size * (size_t)loader->seq_len;
-    open_shard(loader, shard_idx);
-    FSEEK_CHECK(loader->file,
-                (off_t)(loader->data_offset + local_token_pos * sizeof(uint16_t)), SEEK_SET);
-    FREAD_CHECK(loader->read_buf, sizeof(uint16_t), batch_tokens + 1, loader->file);
-
-    for (size_t i = 0; i < batch_tokens; i++) {
-        loader->inputs[i]  = (int)loader->read_buf[i];
-        loader->targets[i] = (int)loader->read_buf[i + 1];
+static void read_batch_at(DataLoader *dl, size_t shard_idx, size_t local_pos) {
+    size_t bt = (size_t)dl->batch_size * (size_t)dl->seq_len;
+    open_shard(dl, shard_idx);
+    FSEEK_CHECK(dl->file, (off_t)(dl->data_offset + local_pos * sizeof(uint16_t)), SEEK_SET);
+    FREAD_CHECK(dl->read_buf, sizeof(uint16_t), bt + 1, dl->file);
+    for (size_t i = 0; i < bt; i++) {
+        dl->inputs[i]  = (int)dl->read_buf[i];
+        dl->targets[i] = (int)dl->read_buf[i + 1];
     }
 }
 
-int dataloader_init(DataLoader *loader, const char *pattern, int B, int T) {
-    memset(loader, 0, sizeof(DataLoader));
-    if (!pattern || pattern[0] == '\0' || B <= 0 || T <= 0) {
+int dataloader_init(DataLoader *dl, const char *pattern, int B, int T) {
+    if (!dl) return -1;
+    memset(dl, 0, sizeof(DataLoader));
+    if (!pattern || !pattern[0] || B <= 0 || B > LLM_MAX_ALLOWED_BATCH ||
+        T <= 0 || T > LLM_MAX_ALLOWED_SEQ_LEN) {
         fprintf(stderr, "[ERROR] Invalid DataLoader arguments.\n");
         return -1;
     }
 
     glob_t g;
     memset(&g, 0, sizeof(g));
-    int glob_rc = glob(pattern, 0, NULL, &g);
-    if (glob_rc != 0 || g.gl_pathc == 0) {
+    if (glob(pattern, 0, NULL, &g) != 0 || g.gl_pathc == 0) {
         fprintf(stderr, "[ERROR] Could not open dataset file '%s'.\n", pattern);
         globfree(&g);
         return -1;
     }
 
-    size_t batch_tokens = (size_t)B * (size_t)T;
-    loader->shards = (DataShard *)CALLOC_CHECK(g.gl_pathc, sizeof(DataShard));
-    loader->num_shards = g.gl_pathc;
-
-    size_t total_tokens  = 0;
-    size_t total_batches = 0;
+    size_t bt = (size_t)B * (size_t)T;
+    dl->shards = (DataShard *)CALLOC_CHECK(g.gl_pathc, sizeof(DataShard));
+    dl->num_shards = g.gl_pathc;
     for (size_t i = 0; i < g.gl_pathc; i++) {
-        if (inspect_shard(g.gl_pathv[i], batch_tokens, &loader->shards[i]) != 0) {
+        if (inspect_shard(g.gl_pathv[i], bt, &dl->shards[i]) != 0 ||
+            dl->shards[i].num_tokens > SIZE_MAX - dl->num_tokens) {
             globfree(&g);
-            dataloader_free(loader);
+            dataloader_free(dl);
             return -1;
         }
-        total_tokens  += loader->shards[i].num_tokens;
-        total_batches += loader->shards[i].num_batches;
+        dl->num_tokens  += dl->shards[i].num_tokens;
+        dl->num_batches += dl->shards[i].num_batches;
     }
     globfree(&g);
 
-    snprintf(loader->filepath, sizeof(loader->filepath), "%s", pattern);
-    loader->batch_size    = B;
-    loader->seq_len       = T;
-    loader->num_tokens    = total_tokens;
-    loader->num_batches   = total_batches;
-    loader->current_epoch = SIZE_MAX;
-    loader->inputs        = (int *)MALLOC_CHECK(batch_tokens * sizeof(int));
-    loader->targets       = (int *)MALLOC_CHECK(batch_tokens * sizeof(int));
-    loader->read_buf      = (uint16_t *)MALLOC_CHECK((batch_tokens + 1) * sizeof(uint16_t));
-
-    open_shard(loader, 0);
-    dataloader_reset(loader);
+    snprintf(dl->filepath, sizeof(dl->filepath), "%s", pattern);
+    dl->batch_size    = B;
+    dl->seq_len       = T;
+    dl->current_epoch = SIZE_MAX;
+    dl->inputs        = (int *)MALLOC_CHECK(bt * sizeof(int));
+    dl->targets       = (int *)MALLOC_CHECK(bt * sizeof(int));
+    dl->read_buf      = (uint16_t *)MALLOC_CHECK((bt + 1) * sizeof(uint16_t));
+    open_shard(dl, 0);
+    dataloader_reset(dl);
     return 0;
 }
 
-void dataloader_set_shuffle(DataLoader *loader, int enable, uint64_t seed) {
-    if (!loader || loader->num_batches == 0) return;
-    loader->shuffle      = enable ? 1 : 0;
-    loader->shuffle_seed = seed;
-    loader->current_epoch = SIZE_MAX;
-
-    if (loader->shuffle) {
-        if (!loader->batch_order) {
-            loader->batch_order = (size_t *)MALLOC_CHECK(loader->num_batches * sizeof(size_t));
-        }
-        size_t batch_tokens = (size_t)loader->batch_size * (size_t)loader->seq_len;
-        size_t epoch = (loader->current_pos / batch_tokens) / loader->num_batches;
-        rebuild_shuffle_order(loader, epoch);
+void dataloader_set_shuffle(DataLoader *dl, int enable, uint64_t seed) {
+    if (!dl || dl->num_batches == 0) return;
+    dl->shuffle = enable ? 1 : 0;
+    dl->shuffle_seed = seed;
+    dl->current_epoch = SIZE_MAX;
+    if (dl->shuffle) {
+        if (!dl->batch_order) dl->batch_order = (size_t *)MALLOC_CHECK(dl->num_batches * sizeof(size_t));
+        size_t bt = (size_t)dl->batch_size * (size_t)dl->seq_len;
+        rebuild_shuffle_order(dl, (dl->current_pos / bt) / dl->num_batches);
     } else {
-        free(loader->batch_order);
-        loader->batch_order = NULL;
+        free(dl->batch_order);
+        dl->batch_order = NULL;
     }
 }
 
-void dataloader_reset(DataLoader *loader) {
-    dataloader_seek(loader, 0);
-}
+void dataloader_reset(DataLoader *dl) { dataloader_seek(dl, 0); }
 
-void dataloader_seek(DataLoader *loader, size_t token_pos) {
-    size_t batch_tokens = (size_t)loader->batch_size * (size_t)loader->seq_len;
-
-    if (loader->shuffle) {
-        size_t batch_idx = token_pos / batch_tokens;
-        size_t epoch     = batch_idx / loader->num_batches;
-        if (epoch != loader->current_epoch) {
-            rebuild_shuffle_order(loader, epoch);
-        }
-        loader->current_pos = batch_idx * batch_tokens;
+void dataloader_seek(DataLoader *dl, size_t token_pos) {
+    if (!dl || dl->num_batches == 0) return;
+    size_t bt = (size_t)dl->batch_size * (size_t)dl->seq_len;
+    if (dl->shuffle) {
+        size_t bidx = token_pos / bt, epoch = bidx / dl->num_batches;
+        if (epoch != dl->current_epoch) rebuild_shuffle_order(dl, epoch);
+        dl->current_pos = bidx * bt;
         return;
     }
-
-    /* Sequential mode: locate target shard and wrap cleanly across shard boundaries */
     size_t prefix = 0;
-    for (size_t s = 0; s < loader->num_shards; s++) {
-        size_t shard_n = loader->shards[s].num_tokens;
-        if (token_pos < prefix + shard_n) {
+    for (size_t s = 0; s < dl->num_shards; s++) {
+        size_t n = dl->shards[s].num_tokens;
+        if (token_pos < prefix + n) {
             size_t local = token_pos - prefix;
-            if (local + batch_tokens + 1 <= shard_n) {
-                loader->current_pos = token_pos;
-                open_shard(loader, s);
-                FSEEK_CHECK(loader->file,
-                            (off_t)(loader->data_offset + local * sizeof(uint16_t)), SEEK_SET);
+            if (local + bt + 1 <= n) {
+                dl->current_pos = token_pos;
+                open_shard(dl, s);
+                FSEEK_CHECK(dl->file, (off_t)(dl->data_offset + local * sizeof(uint16_t)), SEEK_SET);
                 return;
             }
-            /* Past the last full batch of shard s -> advance to start of next shard */
-            token_pos = prefix + shard_n;
+            token_pos = prefix + n;
         }
-        prefix += shard_n;
+        prefix += n;
     }
-
-    loader->current_pos = 0;
-    open_shard(loader, 0);
-    FSEEK_CHECK(loader->file, (off_t)loader->data_offset, SEEK_SET);
+    dl->current_pos = 0;
+    open_shard(dl, 0);
+    FSEEK_CHECK(dl->file, (off_t)dl->data_offset, SEEK_SET);
 }
 
-void dataloader_next_batch(DataLoader *loader) {
-    size_t batch_tokens = (size_t)loader->batch_size * (size_t)loader->seq_len;
-
-    if (loader->shuffle) {
-        size_t batch_idx = loader->current_pos / batch_tokens;
-        size_t epoch     = batch_idx / loader->num_batches;
-        size_t slot      = batch_idx % loader->num_batches;
-        if (epoch != loader->current_epoch) {
-            rebuild_shuffle_order(loader, epoch);
-        }
-        size_t shard_idx = 0, local_batch = 0;
-        locate_batch(loader, loader->batch_order[slot], &shard_idx, &local_batch);
-        read_tokens_into_batch(loader, shard_idx, local_batch * batch_tokens);
-        loader->current_pos = (batch_idx + 1) * batch_tokens;
+void dataloader_next_batch(DataLoader *dl) {
+    size_t bt = (size_t)dl->batch_size * (size_t)dl->seq_len;
+    if (dl->shuffle) {
+        size_t bidx = dl->current_pos / bt, epoch = bidx / dl->num_batches;
+        if (epoch != dl->current_epoch) rebuild_shuffle_order(dl, epoch);
+        size_t rem = dl->batch_order[bidx % dl->num_batches], s = 0;
+        while (s + 1 < dl->num_shards && rem >= dl->shards[s].num_batches) rem -= dl->shards[s++].num_batches;
+        read_batch_at(dl, s, rem * bt);
+        dl->current_pos = (bidx + 1) * bt;
         return;
     }
 
-    /* Sequential mode: seek normalizes shard boundaries and end-of-epoch wrap */
-    dataloader_seek(loader, loader->current_pos);
+    dataloader_seek(dl, dl->current_pos);
     size_t prefix = 0;
-    for (size_t s = 0; s < loader->current_shard; s++) prefix += loader->shards[s].num_tokens;
-    size_t local = loader->current_pos - prefix;
+    for (size_t s = 0; s < dl->current_shard; s++) prefix += dl->shards[s].num_tokens;
+    size_t local = dl->current_pos - prefix;
+    read_batch_at(dl, dl->current_shard, local);
 
-    read_tokens_into_batch(loader, loader->current_shard, local);
-
-    size_t next_local = local + batch_tokens;
-    if (next_local + batch_tokens + 1 <= loader->shards[loader->current_shard].num_tokens) {
-        loader->current_pos = prefix + next_local;
-    } else if (loader->current_shard + 1 < loader->num_shards) {
-        loader->current_pos = prefix + loader->shards[loader->current_shard].num_tokens;
+    size_t n = dl->shards[dl->current_shard].num_tokens;
+    if (local + 2 * bt + 1 <= n) {
+        dl->current_pos = prefix + local + bt;
+    } else if (dl->current_shard + 1 < dl->num_shards) {
+        dl->current_pos = prefix + n;
     } else {
-        loader->current_pos = 0;
+        dl->current_pos = 0;
     }
 }
 
-void dataloader_free(DataLoader *loader) {
-    if (!loader) return;
-    if (loader->file) fclose(loader->file);
-    if (loader->shards) {
-        for (size_t i = 0; i < loader->num_shards; i++) free(loader->shards[i].path);
-        free(loader->shards);
+void dataloader_free(DataLoader *dl) {
+    if (!dl) return;
+    if (dl->file) fclose(dl->file);
+    if (dl->shards) {
+        for (size_t i = 0; i < dl->num_shards; i++) free(dl->shards[i].path);
+        free(dl->shards);
     }
-    free(loader->batch_order);
-    free(loader->inputs);
-    free(loader->targets);
-    free(loader->read_buf);
-    memset(loader, 0, sizeof(DataLoader));
+    free(dl->batch_order);
+    free(dl->inputs);
+    free(dl->targets);
+    free(dl->read_buf);
+    memset(dl, 0, sizeof(DataLoader));
 }

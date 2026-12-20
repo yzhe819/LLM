@@ -4,27 +4,28 @@
 #include "utils.h"
 
 #include <signal.h>
-#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
 /*
- * Graceful Interrupt Controller
+ * Graceful Stop Controller (SIGINT / SIGTERM + Optional Stop-File)
  *
- * Uses POSIX sigaction() with volatile sig_atomic_t flags and strictly
- * async-signal-safe write() inside the signal handler.
+ * - 1st SIGINT/SIGTERM: sets async-signal-safe flag so the training loop finishes
+ *   the current step, atomically saves a resumable .ckpt, and exits cleanly.
+ * - 2nd SIGINT/SIGTERM: forces immediate _exit(128 + sig).
+ * - Stop-file: touching the configured path stops cleanly after the current step
+ *   and removes the trigger file on exit so resuming does not immediately stop again.
  */
 
-static volatile sig_atomic_t g_stop_requested = 0;
-static volatile sig_atomic_t g_signal_count   = 0;
-static volatile sig_atomic_t g_last_signal    = 0;
+static volatile sig_atomic_t g_stop_requested  = 0;
+static volatile sig_atomic_t g_signal_count    = 0;
+static volatile sig_atomic_t g_last_signal     = 0;
 static int                   g_stopped_by_file = 0;
 static char                  g_stop_file_path[LLM_MAX_PATH_LEN] = {0};
 
 static void handle_stop_signal(int sig) {
     g_signal_count++;
     g_last_signal = sig;
-
     if (g_signal_count == 1) {
         g_stop_requested = 1;
         const char msg[] =
@@ -42,36 +43,32 @@ static void handle_stop_signal(int sig) {
 
 void signal_handler_install(const char *stop_file_path) {
     signal_handler_reset();
-
-    if (stop_file_path && stop_file_path[0] != '\0') {
-        snprintf(g_stop_file_path, sizeof(g_stop_file_path), "%s", stop_file_path);
-    } else {
-        g_stop_file_path[0] = '\0';
+    if (stop_file_path && stop_file_path[0]) {
+        if (llm_copy_str(g_stop_file_path, sizeof(g_stop_file_path), stop_file_path) != 0) {
+            fprintf(stderr, "[WARN] Stop-file path too long; disabling stop-file watcher.\n");
+            g_stop_file_path[0] = '\0';
+        }
     }
-
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_stop_signal;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
-
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 }
 
 void signal_handler_reset(void) {
-    g_stop_requested    = 0;
-    g_signal_count      = 0;
-    g_last_signal       = 0;
-    g_stopped_by_file   = 0;
+    g_stop_requested = 0;
+    g_signal_count = 0;
+    g_last_signal = 0;
+    g_stopped_by_file = 0;
     g_stop_file_path[0] = '\0';
 }
 
 int signal_stop_requested(void) {
-    if (g_stop_requested) {
-        return 1;
-    }
-    if (g_stop_file_path[0] != '\0' && llm_file_exists(g_stop_file_path)) {
+    if (g_stop_requested) return 1;
+    if (g_stop_file_path[0] && llm_file_exists(g_stop_file_path)) {
         g_stop_requested = 1;
         g_stopped_by_file = 1;
         return 1;
@@ -80,14 +77,14 @@ int signal_stop_requested(void) {
 }
 
 const char *signal_stop_reason(void) {
-    if (g_stopped_by_file) return "stop-file";
+    if (g_stopped_by_file)        return "stop-file";
     if (g_last_signal == SIGINT)  return "SIGINT (Ctrl+C)";
     if (g_last_signal == SIGTERM) return "SIGTERM";
     return "none";
 }
 
 void signal_cleanup_stop_file(void) {
-    if (g_stopped_by_file && g_stop_file_path[0] != '\0') {
+    if (g_stopped_by_file && g_stop_file_path[0]) {
         remove(g_stop_file_path);
         g_stopped_by_file = 0;
     }
