@@ -38,6 +38,7 @@ void config_init_defaults(GPT2Config *model, TrainConfig *train,
         *train = (TrainConfig){
             .batch_size        = LLM_DEFAULT_BATCH_SIZE,
             .seq_len           = LLM_DEFAULT_SEQ_LEN,
+            .grad_accum_steps  = LLM_DEFAULT_GRAD_ACCUM,
             .max_steps         = LLM_DEFAULT_MAX_STEPS,
             .learning_rate     = LLM_DEFAULT_LEARNING_RATE,
             .min_learning_rate = LLM_DEFAULT_MIN_LR,
@@ -107,6 +108,7 @@ int config_load_file(const char *filepath, GPT2Config *model, TrainConfig *train
         /* Training hyperparameters */
         {"batch_size",     CFG_INT,   &t->batch_size,        0},
         {"seq_len",        CFG_INT,   &t->seq_len,           0},
+        {"grad_accum",     CFG_INT,   &t->grad_accum_steps,  0},
         {"steps",          CFG_INT,   &t->max_steps,         0},
         {"lr",             CFG_FLOAT, &t->learning_rate,     0},
         {"min_lr",         CFG_FLOAT, &t->min_learning_rate, 0},

@@ -34,7 +34,7 @@ static void test_cli_parse_all_train_flags(void) {
         "--vocab-size", "300", "--max-seq-len", "512",
         "--train-data", "d/train.bin", "--val-data", "d/val.bin",
         "--tokenizer", "d/tok.bin",
-        "-B", "8", "-T", "128",
+        "-B", "8", "-T", "128", "--grad-accum", "4",
         "--steps", "500", "--lr", "0.001", "--min-lr", "0.0001",
         "--warmup", "20", "--weight-decay", "0.05", "--grad-clip", "2.0",
         "--val-every", "10", "--sample-every", "50", "--sample-tokens", "32",
@@ -65,6 +65,7 @@ static void test_cli_parse_all_train_flags(void) {
 
     TEST_ASSERT_EQUAL_INT(8,   opts.train_cfg.batch_size);
     TEST_ASSERT_EQUAL_INT(128, opts.train_cfg.seq_len);
+    TEST_ASSERT_EQUAL_INT(4,   opts.train_cfg.grad_accum_steps);
     TEST_ASSERT_EQUAL_INT(500, opts.train_cfg.max_steps);
     TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.001f,  opts.train_cfg.learning_rate);
     TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.0001f, opts.train_cfg.min_learning_rate);

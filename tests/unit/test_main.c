@@ -106,7 +106,7 @@ static void test_main_train_val_sample_export_inspect_resume_and_generate(void) 
         "llm", "train",
         "--resume", CKPT_PATH,
         "--train-data", TRAIN_BIN,
-        "-B", "2", "-T", "8", "--steps", "6", "--shuffle",
+        "-B", "2", "-T", "8", "--grad-accum", "2", "--steps", "6", "--shuffle",
         "--checkpoint", CKPT_PATH,
         "--stop-file",  STOP_FILE
     };
@@ -156,6 +156,11 @@ static void test_main_error_paths(void) {
 
     const char *train_no_src[] = {"llm", "train", "--train-data", TRAIN_BIN};
     TEST_ASSERT_EQUAL_INT(EXIT_FAILURE, llm_run(4, train_no_src));
+
+    const char *train_bad_accum[] = {
+        "llm", "train", "--init-scratch", "--train-data", TRAIN_BIN, "--grad-accum", "0"
+    };
+    TEST_ASSERT_EQUAL_INT(EXIT_FAILURE, llm_run(7, train_bad_accum));
 
     const char *ins_bad[] = {"llm", "inspect", "build/missing_file.bin"};
     TEST_ASSERT_EQUAL_INT(EXIT_FAILURE, llm_run(3, ins_bad));

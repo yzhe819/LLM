@@ -157,6 +157,7 @@ typedef enum {
 /* Default training hyperparameters */
 #define LLM_DEFAULT_BATCH_SIZE       4
 #define LLM_DEFAULT_SEQ_LEN          64
+#define LLM_DEFAULT_GRAD_ACCUM       1
 #define LLM_DEFAULT_MAX_STEPS        100
 #define LLM_DEFAULT_LEARNING_RATE    3e-4f
 #define LLM_DEFAULT_MIN_LR           3e-5f

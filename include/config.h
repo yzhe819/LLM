@@ -19,8 +19,9 @@ typedef struct {
 } GPT2Config;
 
 typedef struct {
-    int      batch_size;        /* Sequences per step (B)                        */
+    int      batch_size;        /* Sequences per micro-batch (B)                 */
     int      seq_len;           /* Tokens per sequence (T <= max_seq_len)        */
+    int      grad_accum_steps;  /* Micro-batches accumulated per optimizer step  */
     int      max_steps;         /* Total steps (0 = train until Ctrl+C)          */
     float    learning_rate;     /* Peak learning rate                            */
     float    min_learning_rate; /* Minimum LR at end of cosine decay             */

@@ -120,10 +120,60 @@ static void test_optimizer_adamw_step_matches_analytical_formula(void) {
     gpt2_free(&model);
 }
 
+static void test_grad_accumulation_matches_large_batch(void) {
+    GPT2Config mcfg = {8, 13, 16, 2, 2, 8};
+    GPT2 m_large, m_accum;
+    uint64_t s1 = 42ULL, s2 = 42ULL;
+    gpt2_init_random(&m_large, mcfg, &s1);
+    gpt2_init_random(&m_accum, mcfg, &s2);
+
+    /* 4 sequences of length 6 */
+    int inputs[24], targets[24];
+    for (int i = 0; i < 24; i++) {
+        inputs[i]  = (i * 3 + 1) % mcfg.vocab_size;
+        targets[i] = (i * 5 + 2) % mcfg.vocab_size;
+    }
+
+    /* Reference: single full batch (B=4, T=6) */
+    gpt2_zero_grad(&m_large);
+    TEST_ASSERT_EQUAL_INT(0, gpt2_forward(&m_large, inputs, targets, 4, 6));
+    TEST_ASSERT_EQUAL_INT(0, gpt2_backward(&m_large));
+
+    /* Accumulated: two micro-batches (B=2, T=6 each) scaled by 1/2 */
+    gpt2_zero_grad(&m_accum);
+    TEST_ASSERT_EQUAL_INT(0, gpt2_forward(&m_accum, inputs, targets, 2, 6));
+    TEST_ASSERT_EQUAL_INT(0, gpt2_backward(&m_accum));
+    float loss0 = m_accum.mean_loss;
+
+    TEST_ASSERT_EQUAL_INT(0, gpt2_forward(&m_accum, inputs + 12, targets + 12, 2, 6));
+    TEST_ASSERT_EQUAL_INT(0, gpt2_backward(&m_accum));
+    float avg_loss = 0.5f * (loss0 + m_accum.mean_loss);
+
+    optimizer_scale_grads(&m_accum, 0.5f);
+    optimizer_scale_grads(&m_accum, 1.0f); /* no-op path */
+    optimizer_scale_grads(NULL, 0.5f);     /* NULL guard */
+
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, m_large.mean_loss, avg_loss);
+    for (size_t i = 0; i < m_large.num_parameters; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-5f, m_large.grads_memory[i], m_accum.grads_memory[i]);
+    }
+
+    /* Updated weights after AdamW must also match */
+    optimizer_adamw_step(&m_large, 1e-3f, 0.9f, 0.999f, 1e-8f, 0.01f, 1);
+    optimizer_adamw_step(&m_accum, 1e-3f, 0.9f, 0.999f, 1e-8f, 0.01f, 1);
+    for (size_t i = 0; i < m_large.num_parameters; i++) {
+        TEST_ASSERT_FLOAT_WITHIN(1e-5f, m_large.params_memory[i], m_accum.params_memory[i]);
+    }
+
+    gpt2_free(&m_large);
+    gpt2_free(&m_accum);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_optimizer_get_lr_warmup_cosine_and_edge_cases);
     RUN_TEST(test_optimizer_clip_grad_norm);
     RUN_TEST(test_optimizer_adamw_step_matches_analytical_formula);
+    RUN_TEST(test_grad_accumulation_matches_large_batch);
     return UNITY_END();
 }

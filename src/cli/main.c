@@ -165,6 +165,12 @@ static int run_train_mode(const CLIOptions *opts) {
 
     int B = opts->train_cfg.batch_size;
     int T = opts->train_cfg.seq_len;
+    int grad_accum = opts->train_cfg.grad_accum_steps;
+    if (grad_accum <= 0) {
+        fprintf(stderr, "[ERROR] grad_accum (%d) must be >= 1.\n", grad_accum);
+        gpt2_free(&model);
+        return EXIT_FAILURE;
+    }
     if (T > model.config.max_seq_len) {
         fprintf(stderr, "[ERROR] seq_len (%d) exceeds model max_seq_len (%d).\n",
                 T, model.config.max_seq_len);
@@ -241,15 +247,20 @@ static int run_train_mode(const CLIOptions *opts) {
             sampler_generate(&model, tok.init_ok ? &tok : NULL, NULL, 0, &sc);
         }
 
-        dataloader_next_batch(&train_loader);
-        if (gpt2_forward(&model, train_loader.inputs, train_loader.targets, B, T) != 0) {
-            exit_code = EXIT_FAILURE;
-            break;
-        }
         gpt2_zero_grad(&model);
-        if (gpt2_backward(&model) != 0) {
-            exit_code = EXIT_FAILURE;
-            break;
+        float accum_loss = 0.0f;
+        for (int micro = 0; micro < grad_accum; micro++) {
+            dataloader_next_batch(&train_loader);
+            if (gpt2_forward(&model, train_loader.inputs, train_loader.targets, B, T) != 0 ||
+                gpt2_backward(&model) != 0) {
+                exit_code = EXIT_FAILURE;
+                break;
+            }
+            accum_loss += model.mean_loss;
+        }
+        if (exit_code != EXIT_SUCCESS) break;
+        if (grad_accum > 1) {
+            optimizer_scale_grads(&model, 1.0f / (float)grad_accum);
         }
 
         float grad_norm = optimizer_clip_grad_norm(&model, tc->max_grad_norm);
@@ -257,11 +268,12 @@ static int run_train_mode(const CLIOptions *opts) {
         optimizer_adamw_step(&model, lr, tc->beta1, tc->beta2, tc->eps, tc->weight_decay, next_step);
 
         state.step      = next_step;
-        state.last_loss = model.mean_loss;
+        state.last_loss = accum_loss / (float)grad_accum;
         state.data_pos  = (uint64_t)train_loader.current_pos;
 
         double dt_s = llm_time_sec() - t0;
-        double tok_s = (dt_s > 0.0) ? ((double)(B * T) / dt_s) : 0.0;
+        double tok_s = (dt_s > 0.0)
+                     ? ((double)((size_t)B * (size_t)T * (size_t)grad_accum) / dt_s) : 0.0;
         printf("step %5d | loss %.6f | lr %.2e | grad_norm %.3f | %.1f ms (%.0f tok/s)\n",
                state.step, state.last_loss, lr, grad_norm, dt_s * LLM_MS_PER_SEC, tok_s);
         fflush(stdout);

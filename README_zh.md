@@ -31,11 +31,11 @@ make
 # 将示例文本转换为训练数据
 python3 tools/prepare_dataset.py --input data/sample.txt --out-dir data/sample_byte
 
-# 开始训练（随时按 Ctrl+C 安全暂停保存；支持 "data/*.bin" 多分片通配符与 --shuffle 洗牌）
+# 开始训练（随时按 Ctrl+C 安全暂停保存；支持多分片通配符、--shuffle 洗牌与 --grad-accum 梯度累积）
 ./llm train --config configs/default.conf --init-scratch \
     --train-data data/sample_byte/train.bin \
     --tokenizer data/sample_byte/tokenizer.bin \
-    --shuffle --steps 0 --checkpoint checkpoints/sample.ckpt
+    --shuffle --grad-accum 2 --steps 0 --checkpoint checkpoints/sample.ckpt
 ```
 
 想继续训练？直接从上次停下的地方恢复：

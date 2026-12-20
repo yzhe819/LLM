@@ -12,6 +12,9 @@
  */
 float optimizer_get_lr(const TrainConfig *cfg, int step);
 
+/* Rescale all parameter gradients in-place by `scale` (used for grad accumulation/clip). */
+void  optimizer_scale_grads(GPT2 *model, float scale);
+
 /*
  * Compute global L2 norm of all parameter gradients.
  * If max_grad_norm > 0 and norm > max_grad_norm, rescales all gradients in-place

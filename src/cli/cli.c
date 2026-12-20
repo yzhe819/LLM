@@ -57,8 +57,9 @@ void cli_print_usage(const char *prog_name) {
         "  --tokenizer <file>      Optional llm.c tokenizer.bin for decoded sampling\n"
         "  --merges <file>         Optional HuggingFace merges.txt for exact C BPE encoding\n\n"
         "Training & Safe-Stop Options:\n"
-        "  -B, --batch-size <int>  Batch size (default: %d)\n"
+        "  -B, --batch-size <int>  Micro-batch size (default: %d)\n"
         "  -T, --seq-len <int>     Sequence length per step (default: %d)\n"
+        "  --grad-accum <int>      Micro-batches accumulated per update (default: %d)\n"
         "  --steps <int>           Total steps; 0 = train until Ctrl+C (default: %d)\n"
         "  --lr <float>            Peak learning rate (default: %.0e)\n"
         "  --min-lr <float>        Minimum LR after cosine decay (default: %.0e)\n"
@@ -86,7 +87,7 @@ void cli_print_usage(const char *prog_name) {
         LLM_DEFAULT_CONFIG_PATH,
         LLM_DEFAULT_NUM_LAYERS, LLM_DEFAULT_NUM_HEADS, LLM_DEFAULT_CHANNELS,
         LLM_DEFAULT_VOCAB_SIZE, LLM_VOCAB_ALIGN_SCRATCH, LLM_DEFAULT_MAX_SEQ_LEN,
-        LLM_DEFAULT_BATCH_SIZE, LLM_DEFAULT_SEQ_LEN, LLM_DEFAULT_MAX_STEPS,
+        LLM_DEFAULT_BATCH_SIZE, LLM_DEFAULT_SEQ_LEN, LLM_DEFAULT_GRAD_ACCUM, LLM_DEFAULT_MAX_STEPS,
         LLM_DEFAULT_LEARNING_RATE, LLM_DEFAULT_MIN_LR, LLM_DEFAULT_WARMUP_STEPS,
         LLM_DEFAULT_WEIGHT_DECAY, LLM_DEFAULT_MAX_GRAD_NORM,
         LLM_DEFAULT_VAL_EVERY, LLM_DEFAULT_SAMPLE_EVERY, LLM_DEFAULT_SAMPLE_TOKENS,
@@ -169,6 +170,7 @@ int cli_parse(int argc, const char *const *argv, CLIOptions *opts) {
         {"--max-seq-len",   NULL, OPT_INT,   &opts->model_cfg.max_seq_len,       0},
         {"--batch-size",    "-B", OPT_INT,   &opts->train_cfg.batch_size,        0},
         {"--seq-len",       "-T", OPT_INT,   &opts->train_cfg.seq_len,           0},
+        {"--grad-accum",    NULL, OPT_INT,   &opts->train_cfg.grad_accum_steps,  0},
         {"--steps",         NULL, OPT_INT,   &opts->train_cfg.max_steps,         0},
         {"--warmup",        NULL, OPT_INT,   &opts->train_cfg.warmup_steps,      0},
         {"--val-every",     NULL, OPT_INT,   &opts->train_cfg.val_every,         0},
