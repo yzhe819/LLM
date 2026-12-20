@@ -39,12 +39,19 @@
 #define LLMC_DATA_VERSION            1
 
 enum {
-    HDR_MAGIC = 0, HDR_VERSION = 1,
-    HDR_MAX_SEQ_LEN = 2, HDR_VOCAB_SIZE = 3, HDR_NUM_LAYERS = 4,
-    HDR_NUM_HEADS = 5, HDR_CHANNELS = 6, HDR_PADDED_VOCAB = 7,
-    HDR_CKPT_STEP = 8, HDR_CKPT_HAS_OPT = 9,
+    HDR_MAGIC           = 0,
+    HDR_VERSION         = 1,
+    HDR_MAX_SEQ_LEN     = 2,
+    HDR_VOCAB_SIZE      = 3,
+    HDR_NUM_LAYERS      = 4,
+    HDR_NUM_HEADS       = 5,
+    HDR_CHANNELS        = 6,
+    HDR_PADDED_VOCAB    = 7,
+    HDR_CKPT_STEP       = 8,
+    HDR_CKPT_HAS_OPT    = 9,
     HDR_DATA_NUM_TOKENS = 2,
-    HDR_TOK_VOCAB_SIZE = 2, HDR_TOK_EOT_TOKEN = 3
+    HDR_TOK_VOCAB_SIZE  = 2,
+    HDR_TOK_EOT_TOKEN   = 3
 };
 
 /* GPT-2 tensor layout */
@@ -54,10 +61,22 @@ enum {
 #define LLM_VOCAB_ALIGN_GPT2         128
 
 typedef enum {
-    PARAM_IDX_WTE = 0, PARAM_IDX_WPE = 1, PARAM_IDX_LN1W = 2, PARAM_IDX_LN1B = 3,
-    PARAM_IDX_QKVW = 4, PARAM_IDX_QKVB = 5, PARAM_IDX_ATTPROJW = 6, PARAM_IDX_ATTPROJB = 7,
-    PARAM_IDX_LN2W = 8, PARAM_IDX_LN2B = 9, PARAM_IDX_FCW = 10, PARAM_IDX_FCB = 11,
-    PARAM_IDX_FCPROJW = 12, PARAM_IDX_FCPROJB = 13, PARAM_IDX_LNFW = 14, PARAM_IDX_LNFB = 15,
+    PARAM_IDX_WTE      = 0,
+    PARAM_IDX_WPE      = 1,
+    PARAM_IDX_LN1W     = 2,
+    PARAM_IDX_LN1B     = 3,
+    PARAM_IDX_QKVW     = 4,
+    PARAM_IDX_QKVB     = 5,
+    PARAM_IDX_ATTPROJW = 6,
+    PARAM_IDX_ATTPROJB = 7,
+    PARAM_IDX_LN2W     = 8,
+    PARAM_IDX_LN2B     = 9,
+    PARAM_IDX_FCW      = 10,
+    PARAM_IDX_FCB      = 11,
+    PARAM_IDX_FCPROJW  = 12,
+    PARAM_IDX_FCPROJB  = 13,
+    PARAM_IDX_LNFW     = 14,
+    PARAM_IDX_LNFB     = 15,
     NUM_PARAMETER_TENSORS = 16
 } ParamTensorIndex;
 

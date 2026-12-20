@@ -35,18 +35,26 @@ _Static_assert(sizeof(CkptMeta) == LLM_CKPT_META_BYTES, "CkptMeta ABI layout cha
 
 static GPT2Config config_from_header(const int32_t h[LLM_HEADER_INTS], int has_padded) {
     return (GPT2Config){
-        .max_seq_len = h[HDR_MAX_SEQ_LEN], .vocab_size = h[HDR_VOCAB_SIZE],
+        .max_seq_len       = h[HDR_MAX_SEQ_LEN],
+        .vocab_size        = h[HDR_VOCAB_SIZE],
         .padded_vocab_size = has_padded ? h[HDR_PADDED_VOCAB] : h[HDR_VOCAB_SIZE],
-        .num_layers = h[HDR_NUM_LAYERS], .num_heads = h[HDR_NUM_HEADS], .channels = h[HDR_CHANNELS]
+        .num_layers        = h[HDR_NUM_LAYERS],
+        .num_heads         = h[HDR_NUM_HEADS],
+        .channels          = h[HDR_CHANNELS]
     };
 }
 
-static void config_to_header(int32_t h[LLM_HEADER_INTS], int32_t magic, int32_t ver, GPT2Config c) {
+static void config_to_header(int32_t h[LLM_HEADER_INTS], int32_t magic,
+                             int32_t version, GPT2Config c) {
     memset(h, 0, LLM_HEADER_INTS * sizeof(int32_t));
-    h[HDR_MAGIC] = magic;         h[HDR_VERSION] = ver;
-    h[HDR_MAX_SEQ_LEN] = c.max_seq_len; h[HDR_VOCAB_SIZE] = c.vocab_size;
-    h[HDR_NUM_LAYERS] = c.num_layers;   h[HDR_NUM_HEADS] = c.num_heads;
-    h[HDR_CHANNELS] = c.channels;       h[HDR_PADDED_VOCAB] = c.padded_vocab_size;
+    h[HDR_MAGIC]        = magic;
+    h[HDR_VERSION]      = version;
+    h[HDR_MAX_SEQ_LEN]  = c.max_seq_len;
+    h[HDR_VOCAB_SIZE]   = c.vocab_size;
+    h[HDR_NUM_LAYERS]   = c.num_layers;
+    h[HDR_NUM_HEADS]    = c.num_heads;
+    h[HDR_CHANNELS]     = c.channels;
+    h[HDR_PADDED_VOCAB] = c.padded_vocab_size;
 }
 
 static FILE *open_read_header(const char *path, int32_t h[LLM_HEADER_INTS]) {
@@ -66,16 +74,24 @@ static FILE *open_read_header(const char *path, int32_t h[LLM_HEADER_INTS]) {
 
 static FILE *atomic_open(const char *path, char tmp_path[LLM_MAX_TMP_PATH_LEN]) {
     if (!path || !path[0] || llm_ensure_parent_dir(path) != 0) return NULL;
-    int n = snprintf(tmp_path, LLM_MAX_TMP_PATH_LEN, "%s.tmp", path);
-    if (n < 0 || (size_t)n >= LLM_MAX_TMP_PATH_LEN) return NULL;
+    int written = snprintf(tmp_path, LLM_MAX_TMP_PATH_LEN, "%s.tmp", path);
+    if (written < 0 || (size_t)written >= LLM_MAX_TMP_PATH_LEN) return NULL;
+
     FILE *fp = fopen(tmp_path, "wb");
-    if (!fp) fprintf(stderr, "[ERROR] Could not open '%s': %s\n", tmp_path, strerror(errno));
+    if (!fp) {
+        fprintf(stderr, "[ERROR] Could not open '%s': %s\n", tmp_path, strerror(errno));
+    }
     return fp;
 }
 
-static int atomic_finish(FILE *fp, const char *tmp_path, const char *final_path, int ok) {
-    if (!ok || fflush(fp) != 0 ||
-        (fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS && errno != ENOTSUP)) {
+static int atomic_finish(FILE *fp, const char *tmp_path, const char *final_path, int write_ok) {
+    int sync_failed = (!write_ok || fflush(fp) != 0);
+    if (!sync_failed) {
+        if (fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS && errno != ENOTSUP) {
+            sync_failed = 1;
+        }
+    }
+    if (sync_failed) {
         fprintf(stderr, "[ERROR] Write/sync failed for '%s': %s\n", tmp_path, strerror(errno));
         fclose(fp);
         remove(tmp_path);
@@ -93,10 +109,12 @@ CheckpointFormat checkpoint_detect_format(const char *path) {
     if (!path || !path[0]) return CHECKPOINT_FORMAT_UNKNOWN;
     FILE *fp = fopen(path, "rb");
     if (!fp) return CHECKPOINT_FORMAT_UNKNOWN;
+
     int32_t magic = 0;
     size_t n = fread(&magic, sizeof(int32_t), 1, fp);
     fclose(fp);
     if (n != 1) return CHECKPOINT_FORMAT_UNKNOWN;
+
     if (magic == LLMC_MODEL_MAGIC) return CHECKPOINT_FORMAT_LLMC_WEIGHTS;
     if (magic == LLM_CKPT_MAGIC)   return CHECKPOINT_FORMAT_FULL_CKPT;
     return CHECKPOINT_FORMAT_UNKNOWN;
@@ -108,19 +126,20 @@ int checkpoint_load_weights(GPT2 *model, const char *path) {
     FILE *fp = open_read_header(path, h);
     if (!fp) return -1;
 
-    int ver = h[HDR_VERSION];
-    GPT2Config cfg = config_from_header(h, ver == LLMC_MODEL_VERSION);
+    int version = h[HDR_VERSION];
+    GPT2Config cfg = config_from_header(h, version == LLMC_MODEL_VERSION);
     if (h[HDR_MAGIC] != LLMC_MODEL_MAGIC ||
-        (ver != LLMC_MODEL_VERSION_V1 && ver != LLMC_MODEL_VERSION) ||
+        (version != LLMC_MODEL_VERSION_V1 && version != LLMC_MODEL_VERSION) ||
         !gpt2_config_is_valid(&cfg)) {
         fprintf(stderr, "[ERROR] Invalid llm.c weights '%s'.\n", path);
         fclose(fp);
         return -1;
     }
+
     gpt2_alloc_empty(model, cfg);
-    size_t got = fread(model->params_memory, sizeof(float), model->num_parameters, fp);
+    size_t read = fread(model->params_memory, sizeof(float), model->num_parameters, fp);
     fclose(fp);
-    if (got != model->num_parameters) {
+    if (read != model->num_parameters) {
         fprintf(stderr, "[ERROR] Truncated weights in '%s'.\n", path);
         gpt2_free(model);
         return -1;
@@ -130,28 +149,36 @@ int checkpoint_load_weights(GPT2 *model, const char *path) {
 
 int checkpoint_save_weights(const GPT2 *model, const char *path) {
     if (!model || !model->params_memory) return -1;
-    char tmp[LLM_MAX_TMP_PATH_LEN];
-    FILE *fp = atomic_open(path, tmp);
+    char tmp_path[LLM_MAX_TMP_PATH_LEN];
+    FILE *fp = atomic_open(path, tmp_path);
     if (!fp) return -1;
+
     int32_t h[LLM_HEADER_INTS];
     config_to_header(h, LLMC_MODEL_MAGIC, LLMC_MODEL_VERSION, model->config);
     int ok = (fwrite(h, sizeof(int32_t), LLM_HEADER_INTS, fp) == LLM_HEADER_INTS) &&
-             (fwrite(model->params_memory, sizeof(float), model->num_parameters, fp) == model->num_parameters);
-    return atomic_finish(fp, tmp, path, ok);
+             (fwrite(model->params_memory, sizeof(float), model->num_parameters, fp) ==
+              model->num_parameters);
+    return atomic_finish(fp, tmp_path, path, ok);
 }
 
 int checkpoint_save_training(const GPT2 *model, const TrainingState *state, const char *path) {
     if (!model || !model->params_memory || !state) return -1;
-    char tmp[LLM_MAX_TMP_PATH_LEN];
-    FILE *fp = atomic_open(path, tmp);
+    char tmp_path[LLM_MAX_TMP_PATH_LEN];
+    FILE *fp = atomic_open(path, tmp_path);
     if (!fp) return -1;
 
     int has_opt = (model->m_memory != NULL && model->v_memory != NULL);
     int32_t h[LLM_HEADER_INTS];
     config_to_header(h, LLM_CKPT_MAGIC, LLM_CKPT_VERSION, model->config);
-    h[HDR_CKPT_STEP] = state->step;
+    h[HDR_CKPT_STEP]    = state->step;
     h[HDR_CKPT_HAS_OPT] = has_opt;
-    CkptMeta meta = {state->last_loss, 0, state->rng_state, state->data_pos};
+
+    CkptMeta meta = {
+        .last_loss = state->last_loss,
+        .reserved  = 0,
+        .rng_state = state->rng_state,
+        .data_pos  = state->data_pos
+    };
 
     size_t n = model->num_parameters;
     int ok = (fwrite(h, sizeof(int32_t), LLM_HEADER_INTS, fp) == LLM_HEADER_INTS) &&
@@ -161,7 +188,7 @@ int checkpoint_save_training(const GPT2 *model, const TrainingState *state, cons
         ok = (fwrite(model->m_memory, sizeof(float), n, fp) == n) &&
              (fwrite(model->v_memory, sizeof(float), n, fp) == n);
     }
-    return atomic_finish(fp, tmp, path, ok);
+    return atomic_finish(fp, tmp_path, path, ok);
 }
 
 int checkpoint_load_training(GPT2 *model, TrainingState *state, const char *path) {
@@ -189,13 +216,19 @@ int checkpoint_load_training(GPT2 *model, TrainingState *state, const char *path
              (fread(model->v_memory, sizeof(float), n, fp) == n);
     }
     fclose(fp);
+
     if (!ok) {
         fprintf(stderr, "[ERROR] Truncated payload in '%s'.\n", path);
         gpt2_free(model);
         return -1;
     }
     if (state) {
-        *state = (TrainingState){h[HDR_CKPT_STEP], meta.last_loss, meta.rng_state, meta.data_pos};
+        *state = (TrainingState){
+            .step      = h[HDR_CKPT_STEP],
+            .last_loss = meta.last_loss,
+            .rng_state = meta.rng_state,
+            .data_pos  = meta.data_pos
+        };
     }
     return 0;
 }
@@ -204,12 +237,16 @@ int checkpoint_load_auto(GPT2 *model, TrainingState *state,
                          const char *path, CheckpointFormat *out_format) {
     CheckpointFormat fmt = checkpoint_detect_format(path);
     if (out_format) *out_format = fmt;
+
     if (fmt == CHECKPOINT_FORMAT_LLMC_WEIGHTS) {
         if (state) memset(state, 0, sizeof(TrainingState));
         return checkpoint_load_weights(model, path);
     }
-    if (fmt == CHECKPOINT_FORMAT_FULL_CKPT) return checkpoint_load_training(model, state, path);
-    fprintf(stderr, "[ERROR] Unknown or unreadable model/checkpoint: '%s'\n", path ? path : "(null)");
+    if (fmt == CHECKPOINT_FORMAT_FULL_CKPT) {
+        return checkpoint_load_training(model, state, path);
+    }
+    fprintf(stderr, "[ERROR] Unknown or unreadable model/checkpoint: '%s'\n",
+            path ? path : "(null)");
     return -1;
 }
 
@@ -220,32 +257,42 @@ int checkpoint_inspect(const char *path) {
 
     int is_weights = (h[HDR_MAGIC] == LLMC_MODEL_MAGIC);
     int is_ckpt    = (h[HDR_MAGIC] == LLM_CKPT_MAGIC);
-    GPT2Config cfg = config_from_header(h, !(is_weights && h[HDR_VERSION] == LLMC_MODEL_VERSION_V1));
+    int has_padded = !(is_weights && h[HDR_VERSION] == LLMC_MODEL_VERSION_V1);
+    GPT2Config cfg = config_from_header(h, has_padded);
+
     if ((!is_weights && !is_ckpt) || !gpt2_config_is_valid(&cfg)) {
         fprintf(stderr, "[ERROR] Invalid or unrecognized file '%s'.\n", path);
         fclose(fp);
         return -1;
     }
 
-    size_t ps[NUM_PARAMETER_TENSORS];
-    size_t total = tensor_fill_param_sizes(ps, cfg);
+    size_t param_sizes[NUM_PARAMETER_TENSORS];
+    size_t total = tensor_fill_param_sizes(param_sizes, cfg);
+    double mb = (double)(total * sizeof(float)) / LLM_BYTES_PER_MB;
+
     printf("File Inspection: %s\n"
            "  Format     : %s (magic=%d, version=%d)\n"
            "  Config     : L=%d, NH=%d, C=%d, V=%d (pad=%d), maxT=%d\n"
            "  Parameters : %zu (%.2f MB weights)\n",
-           path, is_weights ? "llm.c Weights (.bin)" : "Full Resumable Training Checkpoint (.ckpt)",
-           h[HDR_MAGIC], h[HDR_VERSION], cfg.num_layers, cfg.num_heads, cfg.channels,
+           path,
+           is_weights ? "llm.c Weights (.bin)" : "Full Resumable Training Checkpoint (.ckpt)",
+           h[HDR_MAGIC], h[HDR_VERSION],
+           cfg.num_layers, cfg.num_heads, cfg.channels,
            cfg.vocab_size, cfg.padded_vocab_size, cfg.max_seq_len,
-           total, (double)(total * sizeof(float)) / LLM_BYTES_PER_MB);
+           total, mb);
+
     if (is_ckpt) {
         CkptMeta meta;
         if (fread(&meta, sizeof(CkptMeta), 1, fp) == 1) {
             printf("  State      : step=%d, opt=%s, loss=%.6f, cursor=%llu, rng=%llu\n",
-                   h[HDR_CKPT_STEP], h[HDR_CKPT_HAS_OPT] ? "AdamW" : "none",
-                   meta.last_loss, (unsigned long long)meta.data_pos,
+                   h[HDR_CKPT_STEP],
+                   h[HDR_CKPT_HAS_OPT] ? "AdamW" : "none",
+                   meta.last_loss,
+                   (unsigned long long)meta.data_pos,
                    (unsigned long long)meta.rng_state);
         }
     }
+
     fclose(fp);
     return 0;
 }

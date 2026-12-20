@@ -10,19 +10,34 @@
 /* Complete GPT-2 model state with lazy activation, gradient, and AdamW allocation. */
 typedef struct {
     GPT2Config            config;
-    ParameterTensors      params, grads;
+
+    /* Parameters and parameter gradients */
+    ParameterTensors      params;
+    ParameterTensors      grads;
     size_t                param_sizes[NUM_PARAMETER_TENSORS];
-    float                *params_memory, *grads_memory, *m_memory, *v_memory;
+    float                *params_memory;
+    float                *grads_memory;
     size_t                num_parameters;
+
+    /* AdamW moment buffers (lazily allocated on first update) */
+    float                *m_memory;
+    float                *v_memory;
+
+    /* Forward activations and backward scratch (lazily sized to B, T) */
     ActivationTensors     acts;
     size_t                act_sizes[NUM_ACTIVATION_TENSORS];
     float                *acts_memory;
     size_t                num_activations;
+
     GradActivationTensors grads_acts;
     float                *grads_acts_memory;
     size_t                num_grad_acts;
-    int                   batch_size, seq_len;
-    int                  *inputs, *targets;
+
+    /* Cached batch shape & inputs from the latest forward pass */
+    int                   batch_size;
+    int                   seq_len;
+    int                  *inputs;
+    int                  *targets;
     float                 mean_loss;
 } GPT2;
 

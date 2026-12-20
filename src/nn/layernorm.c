@@ -13,18 +13,30 @@
 void layernorm_forward(float *out, float *mean, float *rstd,
                        const float *inp, const float *weight, const float *bias,
                        int B, int T, int C) {
-    for (size_t bt = 0; bt < (size_t)B * T; bt++) {
+    size_t num_tokens = (size_t)B * (size_t)T;
+    for (size_t bt = 0; bt < num_tokens; bt++) {
         const float *x = inp + bt * C;
-        float *y = out + bt * C;
-        float m = 0.0f, v = 0.0f;
-        for (int i = 0; i < C; i++) m += x[i];
-        m /= (float)C;
+        float       *y = out + bt * C;
+
+        float m = 0.0f;
         for (int i = 0; i < C; i++) {
-            float d = x[i] - m;
-            v += d * d;
+            m += x[i];
         }
-        float s = 1.0f / sqrtf(v / (float)C + LLM_LAYERNORM_EPS);
-        for (int i = 0; i < C; i++) y[i] = ((x[i] - m) * s) * weight[i] + bias[i];
+        m /= (float)C;
+
+        float var = 0.0f;
+        for (int i = 0; i < C; i++) {
+            float diff = x[i] - m;
+            var += diff * diff;
+        }
+        var /= (float)C;
+
+        float s = 1.0f / sqrtf(var + LLM_LAYERNORM_EPS);
+        for (int i = 0; i < C; i++) {
+            float norm = (x[i] - m) * s;
+            y[i] = norm * weight[i] + bias[i];
+        }
+
         if (mean) mean[bt] = m;
         if (rstd) rstd[bt] = s;
     }
@@ -33,20 +45,30 @@ void layernorm_forward(float *out, float *mean, float *rstd,
 void layernorm_backward(float *dinp, float *dweight, float *dbias,
                         const float *dout, const float *inp, const float *weight,
                         const float *mean, const float *rstd, int B, int T, int C) {
-    for (size_t bt = 0; bt < (size_t)B * T; bt++) {
-        const float *dout_bt = dout + bt * C, *inp_bt = inp + bt * C;
-        float *dinp_bt = dinp + bt * C;
-        float m = mean[bt], s = rstd[bt];
-        float dnorm_mean = 0.0f, dnorm_norm_mean = 0.0f;
+    size_t num_tokens = (size_t)B * (size_t)T;
+    for (size_t bt = 0; bt < num_tokens; bt++) {
+        const float *dout_bt = dout + bt * C;
+        const float *inp_bt  = inp + bt * C;
+        float       *dinp_bt = dinp + bt * C;
+        float m = mean[bt];
+        float s = rstd[bt];
+
+        /* Pass 1: compute the two channel-wise reductions */
+        float dnorm_mean = 0.0f;
+        float dnorm_norm_mean = 0.0f;
         for (int i = 0; i < C; i++) {
-            float norm = (inp_bt[i] - m) * s, dnorm = weight[i] * dout_bt[i];
-            dnorm_mean += dnorm;
+            float norm  = (inp_bt[i] - m) * s;
+            float dnorm = weight[i] * dout_bt[i];
+            dnorm_mean      += dnorm;
             dnorm_norm_mean += dnorm * norm;
         }
-        dnorm_mean /= (float)C;
+        dnorm_mean      /= (float)C;
         dnorm_norm_mean /= (float)C;
+
+        /* Pass 2: accumulate gradients into dbias, dweight, and dinp */
         for (int i = 0; i < C; i++) {
-            float norm = (inp_bt[i] - m) * s, dnorm = weight[i] * dout_bt[i];
+            float norm  = (inp_bt[i] - m) * s;
+            float dnorm = weight[i] * dout_bt[i];
             dbias[i]   += dout_bt[i];
             dweight[i] += norm * dout_bt[i];
             dinp_bt[i] += (dnorm - dnorm_mean - norm * dnorm_norm_mean) * s;

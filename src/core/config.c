@@ -4,7 +4,12 @@
 #include <ctype.h>
 #include <string.h>
 
-typedef enum { CFG_INT, CFG_FLOAT, CFG_U64, CFG_STR } CfgKind;
+typedef enum {
+    CFG_INT,
+    CFG_FLOAT,
+    CFG_U64,
+    CFG_STR
+} CfgKind;
 
 typedef struct {
     const char *key;
@@ -17,49 +22,69 @@ void config_init_defaults(GPT2Config *model, TrainConfig *train,
                           SampleConfig *sample, PathConfig *paths) {
     if (model) {
         *model = (GPT2Config){
-            .max_seq_len = LLM_DEFAULT_MAX_SEQ_LEN, .vocab_size = LLM_DEFAULT_VOCAB_SIZE,
+            .max_seq_len       = LLM_DEFAULT_MAX_SEQ_LEN,
+            .vocab_size        = LLM_DEFAULT_VOCAB_SIZE,
             .padded_vocab_size = llm_pad_vocab_size(LLM_DEFAULT_VOCAB_SIZE, LLM_VOCAB_ALIGN_SCRATCH),
-            .num_layers = LLM_DEFAULT_NUM_LAYERS, .num_heads = LLM_DEFAULT_NUM_HEADS,
-            .channels = LLM_DEFAULT_CHANNELS
+            .num_layers        = LLM_DEFAULT_NUM_LAYERS,
+            .num_heads         = LLM_DEFAULT_NUM_HEADS,
+            .channels          = LLM_DEFAULT_CHANNELS
         };
     }
     if (train) {
         *train = (TrainConfig){
-            .batch_size = LLM_DEFAULT_BATCH_SIZE, .seq_len = LLM_DEFAULT_SEQ_LEN,
-            .grad_accum_steps = LLM_DEFAULT_GRAD_ACCUM, .max_steps = LLM_DEFAULT_MAX_STEPS,
-            .learning_rate = LLM_DEFAULT_LEARNING_RATE, .min_learning_rate = LLM_DEFAULT_MIN_LR,
-            .warmup_steps = LLM_DEFAULT_WARMUP_STEPS, .beta1 = LLM_DEFAULT_BETA1,
-            .beta2 = LLM_DEFAULT_BETA2, .eps = LLM_DEFAULT_ADAM_EPS,
-            .weight_decay = LLM_DEFAULT_WEIGHT_DECAY, .max_grad_norm = LLM_DEFAULT_MAX_GRAD_NORM,
-            .val_every = LLM_DEFAULT_VAL_EVERY, .val_batches = LLM_DEFAULT_VAL_BATCHES,
-            .sample_every = LLM_DEFAULT_SAMPLE_EVERY, .sample_tokens = LLM_DEFAULT_SAMPLE_TOKENS,
-            .save_every = LLM_DEFAULT_SAVE_EVERY, .shuffle = LLM_DEFAULT_SHUFFLE,
-            .seed = LLM_DEFAULT_TRAIN_SEED
+            .batch_size        = LLM_DEFAULT_BATCH_SIZE,
+            .seq_len           = LLM_DEFAULT_SEQ_LEN,
+            .grad_accum_steps  = LLM_DEFAULT_GRAD_ACCUM,
+            .max_steps         = LLM_DEFAULT_MAX_STEPS,
+            .learning_rate     = LLM_DEFAULT_LEARNING_RATE,
+            .min_learning_rate = LLM_DEFAULT_MIN_LR,
+            .warmup_steps      = LLM_DEFAULT_WARMUP_STEPS,
+            .beta1             = LLM_DEFAULT_BETA1,
+            .beta2             = LLM_DEFAULT_BETA2,
+            .eps               = LLM_DEFAULT_ADAM_EPS,
+            .weight_decay      = LLM_DEFAULT_WEIGHT_DECAY,
+            .max_grad_norm     = LLM_DEFAULT_MAX_GRAD_NORM,
+            .val_every         = LLM_DEFAULT_VAL_EVERY,
+            .val_batches       = LLM_DEFAULT_VAL_BATCHES,
+            .sample_every      = LLM_DEFAULT_SAMPLE_EVERY,
+            .sample_tokens     = LLM_DEFAULT_SAMPLE_TOKENS,
+            .save_every        = LLM_DEFAULT_SAVE_EVERY,
+            .shuffle           = LLM_DEFAULT_SHUFFLE,
+            .seed              = LLM_DEFAULT_TRAIN_SEED
         };
     }
     if (sample) {
         *sample = (SampleConfig){
-            .max_new_tokens = LLM_DEFAULT_MAX_NEW_TOKENS, .top_k = LLM_DEFAULT_TOP_K,
-            .temperature = LLM_DEFAULT_TEMPERATURE, .top_p = LLM_DEFAULT_TOP_P,
-            .seed = LLM_DEFAULT_SAMPLE_SEED
+            .max_new_tokens = LLM_DEFAULT_MAX_NEW_TOKENS,
+            .top_k          = LLM_DEFAULT_TOP_K,
+            .temperature    = LLM_DEFAULT_TEMPERATURE,
+            .top_p          = LLM_DEFAULT_TOP_P,
+            .seed           = LLM_DEFAULT_SAMPLE_SEED
         };
     }
     if (paths) {
         memset(paths, 0, sizeof(PathConfig));
-        (void)llm_copy_str(paths->checkpoint_path, sizeof(paths->checkpoint_path), LLM_DEFAULT_CHECKPOINT_PATH);
-        (void)llm_copy_str(paths->stop_file_path,  sizeof(paths->stop_file_path),  LLM_DEFAULT_STOP_FILE_PATH);
+        (void)llm_copy_str(paths->checkpoint_path, sizeof(paths->checkpoint_path),
+                           LLM_DEFAULT_CHECKPOINT_PATH);
+        (void)llm_copy_str(paths->stop_file_path, sizeof(paths->stop_file_path),
+                           LLM_DEFAULT_STOP_FILE_PATH);
     }
 }
 
-/* Single source of truth mapping config keys & CLI flags to typed fields. */
+/* Single source of truth mapping config file keys and CLI flags to struct fields. */
 int config_set_kv(const char *key, const char *val, GPT2Config *model,
                   TrainConfig *train, SampleConfig *sample, PathConfig *paths) {
     if (!key) return 1;
-    GPT2Config dm = {0}; TrainConfig dt = {0}; SampleConfig ds = {0}; PathConfig dp = {0};
-    GPT2Config   *m = model  ? model  : &dm;
-    TrainConfig  *t = train  ? train  : &dt;
-    SampleConfig *s = sample ? sample : &ds;
-    PathConfig   *p = paths  ? paths  : &dp;
+
+    GPT2Config   dummy_model  = {0};
+    TrainConfig  dummy_train  = {0};
+    SampleConfig dummy_sample = {0};
+    PathConfig   dummy_paths  = {0};
+
+    GPT2Config   *m = model  ? model  : &dummy_model;
+    TrainConfig  *t = train  ? train  : &dummy_train;
+    SampleConfig *s = sample ? sample : &dummy_sample;
+    PathConfig   *p = paths  ? paths  : &dummy_paths;
 
     const CfgEntry table[] = {
         {"max_seq_len",   CFG_INT,   &m->max_seq_len,       0},
@@ -103,9 +128,11 @@ int config_set_kv(const char *key, const char *val, GPT2Config *model,
         {"log_file",      CFG_STR,   p->log_file_path,      sizeof(p->log_file_path)}
     };
 
-    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+    const size_t num_entries = sizeof(table) / sizeof(table[0]);
+    for (size_t i = 0; i < num_entries; i++) {
         if (strcmp(key, table[i].key) != 0) continue;
         if (!val) return 0; /* Key existence probe */
+
         int rc = 0;
         switch (table[i].kind) {
             case CFG_INT:   rc = llm_parse_int(val, (int *)table[i].dst); break;
@@ -114,8 +141,10 @@ int config_set_kv(const char *key, const char *val, GPT2Config *model,
             case CFG_STR:   rc = llm_copy_str((char *)table[i].dst, table[i].dst_size, val); break;
         }
         if (rc != 0) return -1;
+
         if (strcmp(key, "vocab_size") == 0 && model) {
-            model->padded_vocab_size = llm_pad_vocab_size(model->vocab_size, LLM_VOCAB_ALIGN_SCRATCH);
+            model->padded_vocab_size =
+                llm_pad_vocab_size(model->vocab_size, LLM_VOCAB_ALIGN_SCRATCH);
         } else if (strcmp(key, "seed") == 0) {
             s->seed = t->seed;
         }
@@ -127,7 +156,9 @@ int config_set_kv(const char *key, const char *val, GPT2Config *model,
 static char *trim_whitespace(char *s) {
     while (*s && isspace((unsigned char)*s)) s++;
     size_t len = strlen(s);
-    while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
+    while (len > 0 && isspace((unsigned char)s[len - 1])) {
+        s[--len] = '\0';
+    }
     return s;
 }
 
@@ -142,6 +173,7 @@ int config_load_file(const char *filepath, GPT2Config *model, TrainConfig *train
 
     char line[LLM_MAX_CONFIG_LINE_LEN];
     int line_no = 0;
+
     while (fgets(line, sizeof(line), fp) != NULL) {
         line_no++;
         size_t raw_len = strlen(line);
@@ -151,8 +183,10 @@ int config_load_file(const char *filepath, GPT2Config *model, TrainConfig *train
             fclose(fp);
             return -1;
         }
+
         char *comment = strchr(line, '#');
         if (comment) *comment = '\0';
+
         char *trimmed = trim_whitespace(line);
         if (!trimmed[0]) continue;
 
@@ -163,12 +197,14 @@ int config_load_file(const char *filepath, GPT2Config *model, TrainConfig *train
             return -1;
         }
         *eq = '\0';
+
         char *key = trim_whitespace(trimmed);
         char *val = trim_whitespace(eq + 1);
         int rc = config_set_kv(key, val, model, train, sample, paths);
         if (rc != 0) {
             if (rc > 0) {
-                fprintf(stderr, "[ERROR] %s:%d: unknown config key '%s'\n", filepath, line_no, key);
+                fprintf(stderr, "[ERROR] %s:%d: unknown config key '%s'\n",
+                        filepath, line_no, key);
             } else {
                 fprintf(stderr, "[ERROR] %s:%d: invalid value '%s' for key '%s'\n",
                         filepath, line_no, val, key);
@@ -177,6 +213,7 @@ int config_load_file(const char *filepath, GPT2Config *model, TrainConfig *train
             return -1;
         }
     }
+
     fclose(fp);
     return 0;
 }

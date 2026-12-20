@@ -32,10 +32,12 @@ int tokenizer_init(Tokenizer *tok, const char *filename) {
     }
 
     uint32_t h[LLM_HEADER_INTS];
-    if (fread(h, sizeof(uint32_t), LLM_HEADER_INTS, fp) != LLM_HEADER_INTS ||
-        h[HDR_MAGIC] != LLMC_TOKENIZER_MAGIC ||
-        h[HDR_TOK_VOCAB_SIZE] == 0 || h[HDR_TOK_VOCAB_SIZE] > LLM_MAX_ALLOWED_VOCAB ||
-        (h[HDR_VERSION] != LLMC_TOKENIZER_VERSION_V1 && h[HDR_VERSION] != LLMC_TOKENIZER_VERSION_V2)) {
+    int header_ok = (fread(h, sizeof(uint32_t), LLM_HEADER_INTS, fp) == LLM_HEADER_INTS) &&
+                    (h[HDR_MAGIC] == LLMC_TOKENIZER_MAGIC) &&
+                    (h[HDR_TOK_VOCAB_SIZE] > 0 && h[HDR_TOK_VOCAB_SIZE] <= LLM_MAX_ALLOWED_VOCAB) &&
+                    (h[HDR_VERSION] == LLMC_TOKENIZER_VERSION_V1 ||
+                     h[HDR_VERSION] == LLMC_TOKENIZER_VERSION_V2);
+    if (!header_ok) {
         fprintf(stderr, "[ERROR] Invalid tokenizer header in '%s'.\n", filename);
         fclose(fp);
         return -1;
@@ -50,11 +52,16 @@ int tokenizer_init(Tokenizer *tok, const char *filename) {
 
     tok->token_table   = (char **)CALLOC_CHECK(tok->vocab_size, sizeof(char *));
     tok->token_lengths = (int *)CALLOC_CHECK(tok->vocab_size, sizeof(int));
+
     for (uint32_t i = 0; i < tok->vocab_size; i++) {
         uint8_t len = 0;
-        if (fread(&len, 1, 1, fp) != 1) { fclose(fp); tokenizer_free(tok); return -1; }
+        if (fread(&len, 1, 1, fp) != 1) {
+            fclose(fp);
+            tokenizer_free(tok);
+            return -1;
+        }
         tok->token_lengths[i] = (int)len;
-        tok->token_table[i] = (char *)MALLOC_CHECK((size_t)len + 1);
+        tok->token_table[i]   = (char *)MALLOC_CHECK((size_t)len + 1);
         if (len > 0 && fread(tok->token_table[i], 1, len, fp) != len) {
             fclose(fp);
             tokenizer_free(tok);
@@ -62,31 +69,39 @@ int tokenizer_init(Tokenizer *tok, const char *filename) {
         }
         tok->token_table[i][len] = '\0';
     }
+
     fclose(fp);
     tok->init_ok = 1;
     return 0;
 }
 
 const char *tokenizer_decode(const Tokenizer *tok, uint32_t token_id) {
-    return (tok && tok->init_ok && token_id < tok->vocab_size) ? tok->token_table[token_id] : NULL;
+    if (!tok || !tok->init_ok || token_id >= tok->vocab_size) return NULL;
+    return tok->token_table[token_id];
 }
 
 int tokenizer_encode_greedy(const Tokenizer *tok, const char *text,
                             int *out_tokens, int max_tokens) {
     if (!tok || !tok->init_ok || !text || !out_tokens || max_tokens <= 0) return 0;
+
     int count = 0;
-    size_t pos = 0, text_len = strlen(text);
+    size_t pos = 0;
+    size_t text_len = strlen(text);
+
     while (pos < text_len && count < max_tokens) {
-        int best_id = -1, best_len = 0;
-        size_t rem = text_len - pos;
+        int best_id  = -1;
+        int best_len = 0;
+        size_t rem   = text_len - pos;
+
         for (uint32_t i = 0; i < tok->vocab_size; i++) {
             int len = tok->token_lengths[i];
             if (len > best_len && (size_t)len <= rem &&
                 memcmp(text + pos, tok->token_table[i], (size_t)len) == 0) {
                 best_len = len;
-                best_id = (int)i;
+                best_id  = (int)i;
             }
         }
+
         if (best_id >= 0) {
             out_tokens[count++] = best_id;
             pos += (size_t)best_len;
@@ -100,8 +115,8 @@ int tokenizer_encode_greedy(const Tokenizer *tok, const char *text,
 void tokenizer_safe_print(const char *piece) {
     if (!piece || !piece[0]) return;
     if (!piece[1]) {
-        unsigned char b = (unsigned char)piece[0];
-        if (!(isprint(b) || isspace(b))) return;
+        unsigned char byte_val = (unsigned char)piece[0];
+        if (!(isprint(byte_val) || isspace(byte_val))) return;
     }
     printf("%s", piece);
     fflush(stdout);
@@ -110,7 +125,9 @@ void tokenizer_safe_print(const char *piece) {
 void tokenizer_free(Tokenizer *tok) {
     if (!tok) return;
     if (tok->token_table) {
-        for (uint32_t i = 0; i < tok->vocab_size; i++) free(tok->token_table[i]);
+        for (uint32_t i = 0; i < tok->vocab_size; i++) {
+            free(tok->token_table[i]);
+        }
         free(tok->token_table);
     }
     free(tok->token_lengths);

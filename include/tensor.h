@@ -6,31 +6,83 @@
 #include "constants.h"
 
 /*
- * All 16 GPT-2 parameter tensors in exact karpathy/llm.c v3 binary order,
- * backed by one contiguous float arena:
- *   wte (Vp,C), wpe (maxT,C), ln1w/ln1b (L,C), qkvw (L,3C,C), qkvb (L,3C),
- *   attprojw (L,C,C), attprojb (L,C), ln2w/ln2b (L,C), fcw (L,4C,C), fcb (L,4C),
- *   fcprojw (L,C,4C), fcprojb (L,C), lnfw/lnfb (C).
+ * All 16 GPT-2 parameter tensors in exact karpathy/llm.c v3 binary order.
+ * Backed by one contiguous zero-initialized float arena.
  */
 typedef struct {
-    float *wte, *wpe, *ln1w, *ln1b, *qkvw, *qkvb, *attprojw, *attprojb;
-    float *ln2w, *ln2b, *fcw, *fcb, *fcprojw, *fcprojb, *lnfw, *lnfb;
+    float *wte;      /* (Vp, C)         Token embeddings (tied to LM head) */
+    float *wpe;      /* (maxT, C)       Learned position embeddings        */
+    float *ln1w;     /* (L, C)          Pre-attention LayerNorm weights    */
+    float *ln1b;     /* (L, C)          Pre-attention LayerNorm biases     */
+    float *qkvw;     /* (L, 3*C, C)     QKV projection weights             */
+    float *qkvb;     /* (L, 3*C)        QKV projection biases              */
+    float *attprojw; /* (L, C, C)       Attention output weights           */
+    float *attprojb; /* (L, C)          Attention output biases            */
+    float *ln2w;     /* (L, C)          Pre-MLP LayerNorm weights          */
+    float *ln2b;     /* (L, C)          Pre-MLP LayerNorm biases           */
+    float *fcw;      /* (L, 4*C, C)     MLP up-projection weights          */
+    float *fcb;      /* (L, 4*C)        MLP up-projection biases           */
+    float *fcprojw;  /* (L, C, 4*C)     MLP down-projection weights        */
+    float *fcprojb;  /* (L, C)          MLP down-projection biases         */
+    float *lnfw;     /* (C)             Final LayerNorm weights            */
+    float *lnfb;     /* (C)             Final LayerNorm biases             */
 } ParameterTensors;
 
 #define NUM_ACTIVATION_TENSORS 23
+
+/* Forward activations cached for backpropagation (one contiguous float arena). */
 typedef struct {
-    float *encoded;
-    float *ln1, *ln1_mean, *ln1_rstd, *qkv, *atty, *preatt, *att, *attproj, *residual2;
-    float *ln2, *ln2_mean, *ln2_rstd, *fch, *fch_gelu, *fcproj, *residual3;
-    float *lnf, *lnf_mean, *lnf_rstd, *logits, *probs, *losses;
+    float *encoded;   /* (B, T, C)          Token + position embeddings */
+    float *ln1;       /* (L, B, T, C)       LayerNorm 1 output          */
+    float *ln1_mean;  /* (L, B, T)          LayerNorm 1 mean            */
+    float *ln1_rstd;  /* (L, B, T)          LayerNorm 1 inv-std         */
+    float *qkv;       /* (L, B, T, 3*C)     Projected Q, K, V           */
+    float *atty;      /* (L, B, T, C)       Attention output            */
+    float *preatt;    /* (L, B, NH, T, T)   Pre-softmax scores          */
+    float *att;       /* (L, B, NH, T, T)   Attention probabilities     */
+    float *attproj;   /* (L, B, T, C)       Attention projection        */
+    float *residual2; /* (L, B, T, C)       Residual after attention    */
+    float *ln2;       /* (L, B, T, C)       LayerNorm 2 output          */
+    float *ln2_mean;  /* (L, B, T)          LayerNorm 2 mean            */
+    float *ln2_rstd;  /* (L, B, T)          LayerNorm 2 inv-std         */
+    float *fch;       /* (L, B, T, 4*C)     MLP hidden pre-GELU         */
+    float *fch_gelu;  /* (L, B, T, 4*C)     MLP hidden post-GELU        */
+    float *fcproj;    /* (L, B, T, C)       MLP down-projection         */
+    float *residual3; /* (L, B, T, C)       Residual after MLP          */
+    float *lnf;       /* (B, T, C)          Final LayerNorm output      */
+    float *lnf_mean;  /* (B, T)             Final LayerNorm mean        */
+    float *lnf_rstd;  /* (B, T)             Final LayerNorm inv-std     */
+    float *logits;    /* (B, T, Vp)         Vocabulary logits           */
+    float *probs;     /* (B, T, Vp)         Softmax probabilities       */
+    float *losses;    /* (B, T)             Per-token loss              */
 } ActivationTensors;
 
-/* First 10 fields are contiguous per-layer scratch cleared once per backward block. */
 #define NUM_GRAD_ACT_TENSORS 16
+
+/*
+ * Backward activation-gradient scratch arena.
+ * The first 10 fields (dresidual_in .. dfcproj) are contiguous so each
+ * transformer block can zero them with a single memset().
+ */
 typedef struct {
-    float *dresidual_in, *dresidual2, *dln1, *dqkv, *datty;
-    float *dattproj, *dln2, *dfch, *dfch_gelu, *dfcproj;
-    float *dresidual3, *dpreatt, *datt, *dlnf, *dlogits, *dlosses;
+    /* Per-layer scratch (cleared once per block) */
+    float *dresidual_in;  /* (B, T, C)       */
+    float *dresidual2;    /* (B, T, C)       */
+    float *dln1;          /* (B, T, C)       */
+    float *dqkv;          /* (B, T, 3*C)     */
+    float *datty;         /* (B, T, C)       */
+    float *dattproj;      /* (B, T, C)       */
+    float *dln2;          /* (B, T, C)       */
+    float *dfch;          /* (B, T, 4*C)     */
+    float *dfch_gelu;     /* (B, T, 4*C)     */
+    float *dfcproj;       /* (B, T, C)       */
+    /* Cross-layer & output head scratch */
+    float *dresidual3;    /* (B, T, C)       */
+    float *dpreatt;       /* (B, NH, T, T)   */
+    float *datt;          /* (B, NH, T, T)   */
+    float *dlnf;          /* (B, T, C)       */
+    float *dlogits;       /* (B, T, Vp)      */
+    float *dlosses;       /* (B, T)          */
 } GradActivationTensors;
 
 float *tensor_alloc_arena(float **const *dst_ptrs, const size_t *sizes,

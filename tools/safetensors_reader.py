@@ -7,37 +7,53 @@ import json
 import math
 import os
 import struct
+from dataclasses import dataclass
 from typing import BinaryIO
 
 from constants import (
-    DTYPE_ITEMSIZE, GPT2_KEY_PREFIXES, MAX_SAFETENSORS_HEADER_BYTES,
-    SAFETENSORS_HEADER_LEN_BYTES, SAFETENSORS_INDEX_FILE, SAFETENSORS_SINGLE_FILE,
+    DTYPE_ITEMSIZE,
+    GPT2_KEY_PREFIXES,
+    MAX_SAFETENSORS_HEADER_BYTES,
+    SAFETENSORS_HEADER_LEN_BYTES,
+    SAFETENSORS_INDEX_FILE,
+    SAFETENSORS_SINGLE_FILE,
 )
 from llmc_format import bytes_to_f32_array
+
+
+@dataclass(frozen=True)
+class _TensorEntry:
+    path: str
+    data_base: int
+    dtype: str
+    shape: tuple[int, ...]
+    start: int
+    end: int
 
 
 def resolve_safetensors_shards(index_path: str) -> list[tuple[str, str]]:
     """Parse an index.json and return validated (shard_rel, resolved_abs) pairs."""
     base_dir = os.path.realpath(os.path.dirname(os.path.abspath(index_path)))
     with open(index_path, "r", encoding="utf-8") as fp:
-        shards = sorted(set(json.load(fp)["weight_map"].values()))
-    out: list[tuple[str, str]] = []
-    for shard in shards:
-        resolved = os.path.realpath(os.path.join(base_dir, shard))
-        if os.path.commonpath([base_dir, resolved]) != base_dir:
-            raise ValueError(f"Unsafe shard path traversal rejected: '{shard}'")
-        out.append((shard, resolved))
-    return out
+        weight_map = json.load(fp)["weight_map"]
+
+    results: list[tuple[str, str]] = []
+    for shard_rel in sorted(set(weight_map.values())):
+        resolved_abs = os.path.realpath(os.path.join(base_dir, shard_rel))
+        if os.path.commonpath([base_dir, resolved_abs]) != base_dir:
+            raise ValueError(f"Unsafe shard path traversal rejected: '{shard_rel}'")
+        results.append((shard_rel, resolved_abs))
+    return results
 
 
 class SafetensorsReader:
     """On-demand reader for single or sharded `.safetensors` checkpoints."""
 
-    def __init__(self, paths: list[str]):
-        self._index: dict[str, tuple[str, int, str, tuple[int, ...], int, int]] = {}
-        self._handles: dict[str, BinaryIO] = {}
+    def __init__(self, paths: list[str]) -> None:
         if not paths:
             raise ValueError("SafetensorsReader requires at least one file path.")
+        self._index: dict[str, _TensorEntry] = {}
+        self._handles: dict[str, BinaryIO] = {}
         for path in paths:
             self._register_file(path)
 
@@ -57,19 +73,27 @@ class SafetensorsReader:
 
     @classmethod
     def from_path(cls, path: str) -> SafetensorsReader:
+        """Open a directory, an index.json, or a single .safetensors file."""
         if os.path.isdir(path):
-            for name in (SAFETENSORS_INDEX_FILE, SAFETENSORS_SINGLE_FILE):
-                cand = os.path.join(path, name)
-                if os.path.isfile(cand):
-                    path = cand
+            for candidate_name in (SAFETENSORS_INDEX_FILE, SAFETENSORS_SINGLE_FILE):
+                candidate = os.path.join(path, candidate_name)
+                if os.path.isfile(candidate):
+                    path = candidate
                     break
             else:
-                files = sorted(os.path.join(path, f) for f in os.listdir(path) if f.endswith(".safetensors"))
+                files = sorted(
+                    os.path.join(path, name)
+                    for name in os.listdir(path)
+                    if name.endswith(".safetensors")
+                )
                 if not files:
                     raise FileNotFoundError(f"No .safetensors files found in '{path}'")
                 return cls(files)
+
         if path.endswith(".index.json"):
-            return cls([resolved for _, resolved in resolve_safetensors_shards(path)])
+            shard_paths = [resolved for _, resolved in resolve_safetensors_shards(path)]
+            return cls(shard_paths)
+
         return cls([path])
 
     def _register_file(self, path: str) -> None:
@@ -78,23 +102,44 @@ class SafetensorsReader:
             raw_len = fp.read(SAFETENSORS_HEADER_LEN_BYTES)
             if len(raw_len) != SAFETENSORS_HEADER_LEN_BYTES:
                 raise ValueError(f"Invalid safetensors file (too short): {path}")
-            (hdr_len,) = struct.unpack("<Q", raw_len)
-            if hdr_len > MAX_SAFETENSORS_HEADER_BYTES or SAFETENSORS_HEADER_LEN_BYTES + hdr_len > file_size:
-                raise ValueError(f"Invalid safetensors header length in: {path}")
-            header = json.loads(fp.read(hdr_len).decode("utf-8"))
 
-        data_base = SAFETENSORS_HEADER_LEN_BYTES + hdr_len
+            (header_len,) = struct.unpack("<Q", raw_len)
+            if (
+                header_len > MAX_SAFETENSORS_HEADER_BYTES
+                or SAFETENSORS_HEADER_LEN_BYTES + header_len > file_size
+            ):
+                raise ValueError(f"Invalid safetensors header length in: {path}")
+
+            header = json.loads(fp.read(header_len).decode("utf-8"))
+
+        data_base = SAFETENSORS_HEADER_LEN_BYTES + header_len
         for name, meta in header.items():
             if name == "__metadata__":
                 continue
+
             dtype = meta["dtype"]
-            shape = tuple(int(d) for d in meta["shape"])
-            start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-            if any(d < 0 for d in shape) or start < 0 or end < start or data_base + end > file_size:
+            shape = tuple(int(dim) for dim in meta["shape"])
+            start = int(meta["data_offsets"][0])
+            end = int(meta["data_offsets"][1])
+
+            if any(dim < 0 for dim in shape) or start < 0 or end < start:
                 raise ValueError(f"Invalid metadata for tensor '{name}' in '{path}'")
-            if dtype in DTYPE_ITEMSIZE and (end - start) != math.prod(shape) * DTYPE_ITEMSIZE[dtype]:
-                raise ValueError(f"Byte size mismatch for '{name}' in '{path}'")
-            self._index[name] = (path, data_base, dtype, shape, start, end)
+            if data_base + end > file_size:
+                raise ValueError(f"Invalid metadata for tensor '{name}' in '{path}'")
+
+            if dtype in DTYPE_ITEMSIZE:
+                expected_bytes = math.prod(shape) * DTYPE_ITEMSIZE[dtype]
+                if (end - start) != expected_bytes:
+                    raise ValueError(f"Byte size mismatch for '{name}' in '{path}'")
+
+            self._index[name] = _TensorEntry(
+                path=path,
+                data_base=data_base,
+                dtype=dtype,
+                shape=shape,
+                start=start,
+                end=end,
+            )
 
     def keys(self) -> list[str]:
         return list(self._index)
@@ -104,22 +149,28 @@ class SafetensorsReader:
 
     def resolve_gpt2_key(self, suffix: str) -> str:
         for prefix in GPT2_KEY_PREFIXES:
-            if (cand := f"{prefix}{suffix}") in self._index:
-                return cand
-        raise KeyError(f"Tensor '{suffix}' not found (available: {list(self._index)[:8]})")
+            candidate = f"{prefix}{suffix}"
+            if candidate in self._index:
+                return candidate
+        sample_keys = list(self._index)[:8]
+        raise KeyError(f"Tensor '{suffix}' not found (available: {sample_keys})")
 
     def get_f32(self, name: str) -> tuple[array.array, tuple[int, ...]]:
-        if name not in self._index:
+        entry = self._index.get(name)
+        if entry is None:
             raise KeyError(f"Tensor '{name}' not found.")
-        path, base, dtype, shape, start, end = self._index[name]
-        fp = self._handles.get(path)
+
+        fp = self._handles.get(entry.path)
         if fp is None or fp.closed:
-            fp = self._handles[path] = open(path, "rb")
-        fp.seek(base + start)
-        raw = fp.read(end - start)
-        if len(raw) != (end - start):
-            raise IOError(f"Truncated read for tensor '{name}' in '{path}'")
-        return bytes_to_f32_array(raw, dtype), shape
+            fp = open(entry.path, "rb")
+            self._handles[entry.path] = fp
+
+        byte_len = entry.end - entry.start
+        fp.seek(entry.data_base + entry.start)
+        raw = fp.read(byte_len)
+        if len(raw) != byte_len:
+            raise IOError(f"Truncated read for tensor '{name}' in '{entry.path}'")
+        return bytes_to_f32_array(raw, entry.dtype), entry.shape
 
     def get_gpt2_f32(self, suffix: str) -> tuple[array.array, tuple[int, ...]]:
         return self.get_f32(self.resolve_gpt2_key(suffix))

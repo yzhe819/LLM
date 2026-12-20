@@ -3,7 +3,11 @@
 
 #include "config.h"
 
-typedef enum { MODE_TRAIN = 0, MODE_GENERATE = 1, MODE_INSPECT = 2 } RunMode;
+typedef enum {
+    MODE_TRAIN    = 0,
+    MODE_GENERATE = 1,
+    MODE_INSPECT  = 2
+} RunMode;
 
 typedef struct {
     RunMode      mode;

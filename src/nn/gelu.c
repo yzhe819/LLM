@@ -14,17 +14,21 @@
 void gelu_forward(float *out, const float *inp, size_t N) {
     for (size_t i = 0; i < N; i++) {
         float x = inp[i];
-        out[i] = 0.5f * x * (1.0f + tanhf(LLM_GELU_SCALING_FACTOR * (x + LLM_GELU_CUBIC_COEFF * x * x * x)));
+        float cube = LLM_GELU_CUBIC_COEFF * x * x * x;
+        float tanh_arg = LLM_GELU_SCALING_FACTOR * (x + cube);
+        out[i] = 0.5f * x * (1.0f + tanhf(tanh_arg));
     }
 }
 
 void gelu_backward(float *dinp, const float *inp, const float *dout, size_t N) {
     for (size_t i = 0; i < N; i++) {
         float x = inp[i];
-        float t = tanhf(LLM_GELU_SCALING_FACTOR * (x + LLM_GELU_CUBIC_COEFF * x * x * x));
-        float local = 0.5f * (1.0f + t)
-                    + 0.5f * x * (1.0f - t * t) * LLM_GELU_SCALING_FACTOR
-                      * (1.0f + 3.0f * LLM_GELU_CUBIC_COEFF * x * x);
-        dinp[i] += local * dout[i];
+        float cube = LLM_GELU_CUBIC_COEFF * x * x * x;
+        float tanh_out = tanhf(LLM_GELU_SCALING_FACTOR * (x + cube));
+        float sech_sq = 1.0f - tanh_out * tanh_out;
+        float local_grad = 0.5f * (1.0f + tanh_out)
+                         + 0.5f * x * sech_sq * LLM_GELU_SCALING_FACTOR
+                           * (1.0f + 3.0f * LLM_GELU_CUBIC_COEFF * x * x);
+        dinp[i] += local_grad * dout[i];
     }
 }

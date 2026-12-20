@@ -7,11 +7,24 @@
 /* Single-token incremental KV cache and inference scratch arena. */
 typedef struct {
     GPT2Config config;
-    int        seq_len;
-    float     *memory;
+    int        seq_len;     /* Cached token count currently populated */
+    float     *memory;      /* Owning contiguous float arena          */
     size_t     total_floats;
-    float     *k_cache, *v_cache;
-    float     *x, *ln, *qkv, *atty, *proj, *fch, *fch_gelu, *att_scores, *logits;
+
+    /* Layer KV caches: each (L, maxT, C) */
+    float     *k_cache;
+    float     *v_cache;
+
+    /* Single-token (B=1, T=1) scratch slices */
+    float     *x;           /* (C)      residual stream               */
+    float     *ln;          /* (C)      LayerNorm output              */
+    float     *qkv;         /* (3*C)    Q, K, V projection            */
+    float     *atty;        /* (C)      attention output              */
+    float     *proj;        /* (C)      linear projection output      */
+    float     *fch;         /* (4*C)    MLP hidden pre-GELU           */
+    float     *fch_gelu;    /* (4*C)    MLP hidden post-GELU          */
+    float     *att_scores;  /* (maxT)   per-head attention weights    */
+    float     *logits;      /* (Vp)     final vocabulary logits       */
 } KVCache;
 
 int  kv_cache_init(KVCache *cache, GPT2Config config);

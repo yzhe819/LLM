@@ -3,7 +3,10 @@
 #include "utils.h"
 
 static const char *TMP_CONF = "build/test_cli.conf";
-void tearDown(void) { remove(TMP_CONF); }
+
+void tearDown(void) {
+    remove(TMP_CONF);
+}
 
 static void test_cli_defaults_and_usage(void) {
     CLIOptions opts;
@@ -16,17 +19,24 @@ static void test_cli_defaults_and_usage(void) {
 
 static void test_cli_parse_all_train_flags(void) {
     const char *argv[] = {
-        "llm", "train", "--init-scratch", "--layers", "6", "--heads", "6", "--channels", "192",
-        "--vocab-size", "300", "--max-seq-len", "512", "--train-data", "d/train.bin",
-        "--val-data", "d/val.bin", "--tokenizer", "d/tok.bin", "-B", "8", "-T", "128",
-        "--grad-accum", "4", "--steps", "500", "--lr", "0.001", "--min-lr", "0.0001",
-        "--warmup", "20", "--weight-decay", "0.05", "--grad-clip", "2.0", "--val-every", "10",
-        "--sample-every", "50", "--sample-tokens", "32", "--save-every", "100", "--shuffle",
-        "--checkpoint", "c/run.ckpt", "--export", "c/weights.bin", "--stop-file", "c/STOP",
-        "--log-file", "c/metrics.csv", "--seed", "777"
+        "llm", "train", "--init-scratch",
+        "--layers", "6", "--heads", "6", "--channels", "192",
+        "--vocab-size", "300", "--max-seq-len", "512",
+        "--train-data", "d/train.bin", "--val-data", "d/val.bin",
+        "--tokenizer", "d/tok.bin",
+        "-B", "8", "-T", "128", "--grad-accum", "4", "--steps", "500",
+        "--lr", "0.001", "--min-lr", "0.0001", "--warmup", "20",
+        "--weight-decay", "0.05", "--grad-clip", "2.0",
+        "--val-every", "10", "--sample-every", "50", "--sample-tokens", "32",
+        "--save-every", "100", "--shuffle",
+        "--checkpoint", "c/run.ckpt", "--export", "c/weights.bin",
+        "--stop-file", "c/STOP", "--log-file", "c/metrics.csv",
+        "--seed", "777"
     };
+    int argc = (int)(sizeof(argv) / sizeof(argv[0]));
+
     CLIOptions opts;
-    TEST_ASSERT_EQUAL_INT(0, cli_parse((int)(sizeof(argv) / sizeof(argv[0])), argv, &opts));
+    TEST_ASSERT_EQUAL_INT(0, cli_parse(argc, argv, &opts));
     TEST_ASSERT_EQUAL_INT(MODE_TRAIN, opts.mode);
     TEST_ASSERT_EQUAL_INT(1, opts.init_scratch);
     TEST_ASSERT_EQUAL_INT(6, opts.model_cfg.num_layers);
@@ -42,13 +52,22 @@ static void test_cli_parse_all_train_flags(void) {
 
 static void test_cli_config_file_loaded_and_overridden_by_flags(void) {
     FILE *fp = FOPEN_CHECK(TMP_CONF, "w");
-    fprintf(fp, "layers = 8\nbatch_size = 16\nlr = 0.005\nshuffle = 1\ncheckpoint = from_conf.ckpt\n");
+    fprintf(fp,
+            "layers = 8\n"
+            "batch_size = 16\n"
+            "lr = 0.005\n"
+            "shuffle = 1\n"
+            "checkpoint = from_conf.ckpt\n");
     fclose(fp);
+
     const char *argv[] = {
-        "llm", "train", "--batch-size", "2", "--no-shuffle", "--config", TMP_CONF, "--lr", "0.0002"
+        "llm", "train", "--batch-size", "2", "--no-shuffle",
+        "--config", TMP_CONF, "--lr", "0.0002"
     };
+    int argc = (int)(sizeof(argv) / sizeof(argv[0]));
+
     CLIOptions opts;
-    TEST_ASSERT_EQUAL_INT(0, cli_parse((int)(sizeof(argv) / sizeof(argv[0])), argv, &opts));
+    TEST_ASSERT_EQUAL_INT(0, cli_parse(argc, argv, &opts));
     TEST_ASSERT_EQUAL_INT(8, opts.model_cfg.num_layers);
     TEST_ASSERT_EQUAL_INT(2, opts.train_cfg.batch_size);
     TEST_ASSERT_EQUAL_INT(0, opts.train_cfg.shuffle);
@@ -58,12 +77,14 @@ static void test_cli_config_file_loaded_and_overridden_by_flags(void) {
 
 static void test_cli_parse_generate_inspect_help_and_errors(void) {
     CLIOptions opts;
+
     const char *gen[] = {
         "llm", "generate", "--model", "m/gpt2.bin", "--resume", "c/r.ckpt",
-        "--prompt", "Hello world", "--max-tokens", "64", "--temperature", "0.7",
-        "--top-k", "20", "--top-p", "0.9"
+        "--prompt", "Hello world", "--max-tokens", "64",
+        "--temperature", "0.7", "--top-k", "20", "--top-p", "0.9"
     };
-    TEST_ASSERT_EQUAL_INT(0, cli_parse((int)(sizeof(gen) / sizeof(gen[0])), gen, &opts));
+    int gen_argc = (int)(sizeof(gen) / sizeof(gen[0]));
+    TEST_ASSERT_EQUAL_INT(0, cli_parse(gen_argc, gen, &opts));
     TEST_ASSERT_EQUAL_INT(MODE_GENERATE, opts.mode);
     TEST_ASSERT_EQUAL_STRING("Hello world", opts.prompt);
     TEST_ASSERT_EQUAL_INT(20, opts.sample_cfg.top_k);
@@ -72,23 +93,30 @@ static void test_cli_parse_generate_inspect_help_and_errors(void) {
     TEST_ASSERT_EQUAL_INT(0, cli_parse(3, ins, &opts));
     TEST_ASSERT_EQUAL_INT(MODE_INSPECT, opts.mode);
 
-    const char *hlp1[] = {"llm"}, *hlp2[] = {"llm", "--help"}, *hlp3[] = {"llm", "train", "-h"};
-    TEST_ASSERT_EQUAL_INT(1, cli_parse(1, hlp1, &opts));
-    TEST_ASSERT_EQUAL_INT(1, cli_parse(2, hlp2, &opts));
-    TEST_ASSERT_EQUAL_INT(1, cli_parse(3, hlp3, &opts));
+    const char *help1[] = {"llm"};
+    const char *help2[] = {"llm", "--help"};
+    const char *help3[] = {"llm", "train", "-h"};
+    TEST_ASSERT_EQUAL_INT(1, cli_parse(1, help1, &opts));
+    TEST_ASSERT_EQUAL_INT(1, cli_parse(2, help2, &opts));
+    TEST_ASSERT_EQUAL_INT(1, cli_parse(3, help3, &opts));
 
-    const char *e1[] = {"llm", "unknown_cmd"}, *e2[] = {"llm", "inspect"};
-    const char *e3[] = {"llm", "train", "--no-such-flag"}, *e4[] = {"llm", "train", "--lr"};
-    const char *e5[] = {"llm", "train", "--config"}, *e6[] = {"llm", "train", "--config", "build/missing.conf"};
-    const char *e7[] = {"llm", "train", "--lr", "abc"};
-    TEST_ASSERT_EQUAL_INT(-1, cli_parse(2, e1, &opts));
-    TEST_ASSERT_EQUAL_INT(-1, cli_parse(2, e2, &opts));
-    TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, e3, &opts));
-    TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, e4, &opts));
-    TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, e5, &opts));
-    TEST_ASSERT_EQUAL_INT(-1, cli_parse(4, e6, &opts));
-    TEST_ASSERT_EQUAL_INT(-1, cli_parse(4, e7, &opts));
+    const char *err1[] = {"llm", "unknown_cmd"};
+    const char *err2[] = {"llm", "inspect"};
+    const char *err3[] = {"llm", "train", "--no-such-flag"};
+    const char *err4[] = {"llm", "train", "--lr"};
+    const char *err5[] = {"llm", "train", "--config"};
+    const char *err6[] = {"llm", "train", "--config", "build/missing.conf"};
+    const char *err7[] = {"llm", "train", "--lr", "abc"};
+
+    TEST_ASSERT_EQUAL_INT(-1, cli_parse(2, err1, &opts));
+    TEST_ASSERT_EQUAL_INT(-1, cli_parse(2, err2, &opts));
+    TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, err3, &opts));
+    TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, err4, &opts));
+    TEST_ASSERT_EQUAL_INT(-1, cli_parse(3, err5, &opts));
+    TEST_ASSERT_EQUAL_INT(-1, cli_parse(4, err6, &opts));
+    TEST_ASSERT_EQUAL_INT(-1, cli_parse(4, err7, &opts));
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(0, NULL, &opts));
+
     cli_set_defaults(NULL);
 }
 

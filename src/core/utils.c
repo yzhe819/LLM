@@ -149,5 +149,6 @@ float llm_rand_f32(uint64_t *state) {
 
 float llm_rand_normal(uint64_t *state) {
     float u1 = fmaxf(llm_rand_f32(state), LLM_RNG_BOX_MULLER_EPS);
-    return sqrtf(-2.0f * logf(u1)) * cosf((float)(2.0 * LLM_PI) * llm_rand_f32(state));
+    float u2 = llm_rand_f32(state);
+    return sqrtf(-2.0f * logf(u1)) * cosf((float)(2.0 * LLM_PI) * u2);
 }
