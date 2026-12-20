@@ -1,76 +1,44 @@
-"""
-Pure-Python GPT-2 Byte-Level BPE Tokenizer + Simple Byte Tokenizer.
-
-Responsibilities:
-  1. Load GPT-2 vocabulary from HuggingFace `vocab.json` + `merges.txt`
-     (or `tokenizer.json`) with ZERO external packages.
-  2. Encode raw text into GPT-2 token IDs and decode token IDs back to bytes.
-  3. Export `tokenizer.bin` in exact karpathy/llm.c v2 format.
-  4. Provide a 256-token ByteTokenizer for instant offline scratch training.
-"""
+"""Zero-dependency pure-Python GPT-2 Byte-Level BPE and Byte tokenizers."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
-from typing import Dict, List, Optional, Tuple
 
-from constants import (
-    BYTE_EOT_TOKEN,
-    BYTE_VOCAB_SIZE,
-    GPT2_DEFAULT_EOT_ID,
-    GPT2_EOT_TOKEN_STR,
-)
+from constants import BYTE_EOT_TOKEN, BYTE_VOCAB_SIZE, GPT2_DEFAULT_EOT_ID, GPT2_EOT_TOKEN_STR
 from llmc_format import write_llmc_tokenizer
 
-
-def _bytes_to_unicode() -> Dict[int, str]:
-    """
-    Exact OpenAI GPT-2 byte-to-printable-unicode reversible mapping.
-    Maps every byte value 0..255 to a unique printable Unicode character so BPE
-    merges operate cleanly on arbitrary UTF-8 byte sequences without whitespace bugs.
-    """
-    bs = (
-        list(range(ord("!"), ord("~") + 1))
-        + list(range(ord("¡"), ord("¬") + 1))
-        + list(range(ord("®"), ord("ÿ") + 1))
-    )
-    cs = bs[:]
-    n = 0
-    for b in range(BYTE_VOCAB_SIZE):
-        if b not in bs:
-            bs.append(b)
-            cs.append(BYTE_VOCAB_SIZE + n)
-            n += 1
-    return dict(zip(bs, (chr(c) for c in cs)))
-
-
-# Standard GPT-2 regex pre-tokenizer (ASCII-compatible pure Python stdlib version)
 _GPT2_SPLIT_RE = re.compile(
     r"""'s|'t|'re|'ve|'m|'ll|'d| ?[A-Za-z]+| ?[0-9]+| ?[^\sA-Za-z0-9]+|\s+(?!\S)|\s+"""
 )
 
 
+def _bytes_to_unicode() -> dict[int, str]:
+    bs = (list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1))
+          + list(range(ord("®"), ord("ÿ") + 1)))
+    cs = bs[:]
+    extra = [b for b in range(BYTE_VOCAB_SIZE) if b not in bs]
+    bs.extend(extra)
+    cs.extend(BYTE_VOCAB_SIZE + i for i in range(len(extra)))
+    return dict(zip(bs, (chr(c) for c in cs)))
+
+
 class ByteTokenizer:
-    """
-    Minimal 256-token raw byte-level tokenizer (token ID == UTF-8 byte value).
-    Ideal for training a small GPT-2 model from scratch offline in seconds.
-    """
+    """256-token UTF-8 byte tokenizer for instant offline scratch training."""
 
     def __init__(self) -> None:
         self.vocab_size = BYTE_VOCAB_SIZE
         self.eot_token = BYTE_EOT_TOKEN
 
-    def encode(self, text: str) -> List[int]:
+    def encode(self, text: str) -> list[int]:
         return list(text.encode("utf-8"))
 
-    def decode(self, ids: List[int]) -> str:
+    def decode(self, ids: list[int]) -> str:
         return bytes(i for i in ids if 0 <= i < BYTE_VOCAB_SIZE).decode("utf-8", errors="replace")
 
     def export_llmc(self, output_path: str) -> None:
-        token_bytes = [bytes([i]) for i in range(BYTE_VOCAB_SIZE)]
-        write_llmc_tokenizer(output_path, token_bytes, self.eot_token)
+        write_llmc_tokenizer(output_path, [bytes([i]) for i in range(BYTE_VOCAB_SIZE)], self.eot_token)
 
 
 class GPT2BPETokenizer:
@@ -78,144 +46,106 @@ class GPT2BPETokenizer:
 
     def __init__(
         self,
-        encoder: Dict[str, int],
-        bpe_merges: List[Tuple[str, str]],
+        encoder: dict[str, int],
+        bpe_merges: list[tuple[str, str]],
         eot_token: int = GPT2_DEFAULT_EOT_ID,
     ) -> None:
         self.encoder = encoder
         self.decoder = {v: k for k, v in encoder.items()}
         self.vocab_size = len(encoder)
         self.eot_token = eot_token
-
         self.byte_encoder = _bytes_to_unicode()
         self.byte_decoder = {v: k for k, v in self.byte_encoder.items()}
         self.bpe_ranks = {pair: rank for rank, pair in enumerate(bpe_merges)}
-        self._cache: Dict[str, Tuple[str, ...]] = {}
+        self._cache: dict[str, tuple[str, ...]] = {}
 
     @classmethod
-    def from_dir(cls, directory: str) -> "GPT2BPETokenizer":
-        """Load from a directory containing vocab.json + merges.txt, or tokenizer.json."""
-        vocab_path = os.path.join(directory, "vocab.json")
-        merges_path = os.path.join(directory, "merges.txt")
-        tok_json_path = os.path.join(directory, "tokenizer.json")
-
-        if os.path.isfile(vocab_path) and os.path.isfile(merges_path):
-            return cls.from_vocab_merges(vocab_path, merges_path)
-        if os.path.isfile(tok_json_path):
-            return cls.from_tokenizer_json(tok_json_path)
-        raise FileNotFoundError(
-            f"No GPT-2 tokenizer files (vocab.json + merges.txt or tokenizer.json) in '{directory}'"
-        )
+    def from_dir(cls, directory: str) -> GPT2BPETokenizer:
+        vp, mp = os.path.join(directory, "vocab.json"), os.path.join(directory, "merges.txt")
+        tj = os.path.join(directory, "tokenizer.json")
+        if os.path.isfile(vp) and os.path.isfile(mp):
+            return cls.from_vocab_merges(vp, mp)
+        if os.path.isfile(tj):
+            return cls.from_tokenizer_json(tj)
+        raise FileNotFoundError(f"No GPT-2 tokenizer files found in '{directory}'")
 
     @classmethod
-    def from_vocab_merges(cls, vocab_path: str, merges_path: str) -> "GPT2BPETokenizer":
+    def from_vocab_merges(cls, vocab_path: str, merges_path: str) -> GPT2BPETokenizer:
         with open(vocab_path, "r", encoding="utf-8") as fp:
-            encoder: Dict[str, int] = json.load(fp)
-        merges: List[Tuple[str, str]] = []
+            encoder = json.load(fp)
         with open(merges_path, "r", encoding="utf-8") as fp:
-            for line in fp:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split()
-                if len(parts) == 2:
-                    merges.append((parts[0], parts[1]))
-        eot = encoder.get(GPT2_EOT_TOKEN_STR, len(encoder) - 1)
-        return cls(encoder, merges, eot_token=eot)
+            merges = [
+                (parts[0], parts[1])
+                for line in fp if line.strip() and not line.startswith("#")
+                if len(parts := line.split()) == 2
+            ]
+        return cls(encoder, merges, eot_token=encoder.get(GPT2_EOT_TOKEN_STR, len(encoder) - 1))
 
     @classmethod
-    def from_tokenizer_json(cls, tok_json_path: str) -> "GPT2BPETokenizer":
+    def from_tokenizer_json(cls, tok_json_path: str) -> GPT2BPETokenizer:
         with open(tok_json_path, "r", encoding="utf-8") as fp:
             data = json.load(fp)
         model = data["model"]
-        encoder: Dict[str, int] = dict(model["vocab"])
+        encoder = dict(model["vocab"])
         for added in data.get("added_tokens", []):
             encoder[added["content"]] = int(added["id"])
-        merges: List[Tuple[str, str]] = []
+        merges: list[tuple[str, str]] = []
         for entry in model.get("merges", []):
-            if isinstance(entry, str):
-                parts = entry.split()
-                if len(parts) == 2:
-                    merges.append((parts[0], parts[1]))
-            elif isinstance(entry, list) and len(entry) == 2:
-                merges.append((entry[0], entry[1]))
-        eot = encoder.get(GPT2_EOT_TOKEN_STR, len(encoder) - 1)
-        return cls(encoder, merges, eot_token=eot)
+            parts = entry.split() if isinstance(entry, str) else entry
+            if isinstance(parts, list) and len(parts) == 2:
+                merges.append((parts[0], parts[1]))
+        return cls(encoder, merges, eot_token=encoder.get(GPT2_EOT_TOKEN_STR, len(encoder) - 1))
 
-    def _bpe(self, token: str) -> Tuple[str, ...]:
-        cached = self._cache.get(token)
-        if cached is not None:
-            return cached
-
+    def _bpe(self, token: str) -> tuple[str, ...]:
+        if token in self._cache:
+            return self._cache[token]
         word = tuple(token)
-        if len(word) <= 1:
-            self._cache[token] = word
-            return word
-
-        while True:
-            best_pair: Optional[Tuple[str, str]] = None
-            best_rank = float("inf")
-            for i in range(len(word) - 1):
-                pair = (word[i], word[i + 1])
-                rank = self.bpe_ranks.get(pair)
-                if rank is not None and rank < best_rank:
-                    best_rank = rank
-                    best_pair = pair
-
-            if best_pair is None:
+        while len(word) > 1:
+            pairs = ((self.bpe_ranks.get((word[i], word[i + 1])), (word[i], word[i + 1]))
+                     for i in range(len(word) - 1))
+            ranked = [(r, p) for r, p in pairs if r is not None]
+            if not ranked:
                 break
-
-            first, second = best_pair
-            new_word: List[str] = []
+            first, second = min(ranked, key=lambda x: x[0])[1]
+            new_word: list[str] = []
             i = 0
             while i < len(word):
-                if i < len(word) - 1 and word[i] == first and word[i + 1] == second:
+                if i + 1 < len(word) and word[i] == first and word[i + 1] == second:
                     new_word.append(first + second)
                     i += 2
                 else:
                     new_word.append(word[i])
                     i += 1
             word = tuple(new_word)
-            if len(word) == 1:
-                break
-
         self._cache[token] = word
         return word
 
-    def encode(self, text: str) -> List[int]:
-        """Encode UTF-8 text to GPT-2 BPE token IDs using pure Python stdlib."""
-        tokens: List[int] = []
+    def encode(self, text: str) -> list[int]:
+        tokens: list[int] = []
         for match in _GPT2_SPLIT_RE.findall(text):
-            encoded_word = "".join(self.byte_encoder[b] for b in match.encode("utf-8"))
-            for bpe_tok in self._bpe(encoded_word):
-                tid = self.encoder.get(bpe_tok)
-                if tid is not None:
+            encoded = "".join(self.byte_encoder[b] for b in match.encode("utf-8"))
+            for piece in self._bpe(encoded):
+                if (tid := self.encoder.get(piece)) is not None:
                     tokens.append(tid)
         return tokens
 
     def token_id_to_bytes(self, token_id: int) -> bytes:
         piece = self.decoder.get(token_id, "")
-        if piece == GPT2_EOT_TOKEN_STR:
-            return GPT2_EOT_TOKEN_STR.encode("utf-8")
-        # Standard BPE tokens map every unicode char back to its original byte
-        if all(ch in self.byte_decoder for ch in piece):
+        if piece != GPT2_EOT_TOKEN_STR and all(ch in self.byte_decoder for ch in piece):
             return bytes(self.byte_decoder[ch] for ch in piece)
         return piece.encode("utf-8")
 
-    def decode(self, ids: List[int]) -> str:
-        raw = b"".join(self.token_id_to_bytes(i) for i in ids)
-        return raw.decode("utf-8", errors="replace")
+    def decode(self, ids: list[int]) -> str:
+        return b"".join(self.token_id_to_bytes(i) for i in ids).decode("utf-8", errors="replace")
 
     def export_llmc(self, output_path: str) -> None:
         if not self.decoder:
             raise ValueError("Cannot export empty tokenizer vocabulary.")
-        max_id = max(self.decoder.keys())
-        token_bytes = [self.token_id_to_bytes(i) for i in range(max_id + 1)]
-        write_llmc_tokenizer(output_path, token_bytes, self.eot_token)
+        max_id = max(self.decoder)
+        write_llmc_tokenizer(output_path, [self.token_id_to_bytes(i) for i in range(max_id + 1)], self.eot_token)
 
 
 def export_tokenizer_if_present(source_dir: str, out_path: str) -> bool:
-    """Export HuggingFace GPT-2 tokenizer files from `source_dir` to `out_path` if available."""
     try:
         tok = GPT2BPETokenizer.from_dir(source_dir)
     except FileNotFoundError:

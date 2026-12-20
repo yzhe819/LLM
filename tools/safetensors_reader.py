@@ -1,10 +1,4 @@
-"""
-Zero-dependency pure-Python reader for HuggingFace `.safetensors` files.
-
-Validates tensor byte offsets against dtype & shape, guards sharded
-`model.safetensors.index.json` against path traversal, and reuses open file
-handles per shard instead of reopening the file on every tensor read.
-"""
+"""Zero-dependency pure-Python reader for HuggingFace `.safetensors` files."""
 
 from __future__ import annotations
 
@@ -13,30 +7,41 @@ import json
 import math
 import os
 import struct
-from typing import BinaryIO, Dict, List, Tuple
+from typing import BinaryIO
 
 from constants import (
-    DTYPE_ITEMSIZE,
-    GPT2_KEY_PREFIXES,
-    SAFETENSORS_HEADER_LEN_BYTES,
-    SAFETENSORS_INDEX_FILE,
-    SAFETENSORS_SINGLE_FILE,
+    DTYPE_ITEMSIZE, GPT2_KEY_PREFIXES, MAX_SAFETENSORS_HEADER_BYTES,
+    SAFETENSORS_HEADER_LEN_BYTES, SAFETENSORS_INDEX_FILE, SAFETENSORS_SINGLE_FILE,
 )
 from llmc_format import bytes_to_f32_array
 
 
-class SafetensorsReader:
-    """Read tensors on demand from one or more .safetensors files."""
+def resolve_safetensors_shards(index_path: str) -> list[tuple[str, str]]:
+    """Parse an index.json and return validated (shard_rel, resolved_abs) pairs."""
+    base_dir = os.path.realpath(os.path.dirname(os.path.abspath(index_path)))
+    with open(index_path, "r", encoding="utf-8") as fp:
+        shards = sorted(set(json.load(fp)["weight_map"].values()))
+    out: list[tuple[str, str]] = []
+    for shard in shards:
+        resolved = os.path.realpath(os.path.join(base_dir, shard))
+        if os.path.commonpath([base_dir, resolved]) != base_dir:
+            raise ValueError(f"Unsafe shard path traversal rejected: '{shard}'")
+        out.append((shard, resolved))
+    return out
 
-    def __init__(self, paths: List[str]):
-        self._index: Dict[str, Tuple[str, int, str, Tuple[int, ...], int, int]] = {}
-        self._handles: Dict[str, BinaryIO] = {}
+
+class SafetensorsReader:
+    """On-demand reader for single or sharded `.safetensors` checkpoints."""
+
+    def __init__(self, paths: list[str]):
+        self._index: dict[str, tuple[str, int, str, tuple[int, ...], int, int]] = {}
+        self._handles: dict[str, BinaryIO] = {}
         if not paths:
             raise ValueError("SafetensorsReader requires at least one file path.")
         for path in paths:
             self._register_file(path)
 
-    def __enter__(self) -> "SafetensorsReader":
+    def __enter__(self) -> SafetensorsReader:
         return self
 
     def __exit__(self, *args) -> None:
@@ -51,98 +56,70 @@ class SafetensorsReader:
         self.close()
 
     @classmethod
-    def from_path(cls, path: str) -> "SafetensorsReader":
-        """Open a single .safetensors file, index.json, or directory containing them."""
+    def from_path(cls, path: str) -> SafetensorsReader:
         if os.path.isdir(path):
-            index_file = os.path.join(path, SAFETENSORS_INDEX_FILE)
-            single_file = os.path.join(path, SAFETENSORS_SINGLE_FILE)
-            if os.path.isfile(index_file):
-                path = index_file
-            elif os.path.isfile(single_file):
-                path = single_file
+            for name in (SAFETENSORS_INDEX_FILE, SAFETENSORS_SINGLE_FILE):
+                cand = os.path.join(path, name)
+                if os.path.isfile(cand):
+                    path = cand
+                    break
             else:
-                st_files = sorted(
-                    os.path.join(path, f)
-                    for f in os.listdir(path)
-                    if f.endswith(".safetensors")
-                )
-                if not st_files:
+                files = sorted(os.path.join(path, f) for f in os.listdir(path) if f.endswith(".safetensors"))
+                if not files:
                     raise FileNotFoundError(f"No .safetensors files found in '{path}'")
-                return cls(st_files)
-
+                return cls(files)
         if path.endswith(".index.json"):
-            base_dir = os.path.realpath(os.path.dirname(os.path.abspath(path)))
-            with open(path, "r", encoding="utf-8") as fp:
-                index_data = json.load(fp)
-            shard_paths: List[str] = []
-            for shard in sorted(set(index_data["weight_map"].values())):
-                resolved = os.path.realpath(os.path.join(base_dir, shard))
-                if os.path.commonpath([base_dir, resolved]) != base_dir:
-                    raise ValueError(f"Unsafe shard path traversal rejected: '{shard}'")
-                shard_paths.append(resolved)
-            return cls(shard_paths)
-
+            return cls([resolved for _, resolved in resolve_safetensors_shards(path)])
         return cls([path])
 
     def _register_file(self, path: str) -> None:
         file_size = os.path.getsize(path)
         with open(path, "rb") as fp:
-            header_len_raw = fp.read(SAFETENSORS_HEADER_LEN_BYTES)
-            if len(header_len_raw) != SAFETENSORS_HEADER_LEN_BYTES:
+            raw_len = fp.read(SAFETENSORS_HEADER_LEN_BYTES)
+            if len(raw_len) != SAFETENSORS_HEADER_LEN_BYTES:
                 raise ValueError(f"Invalid safetensors file (too short): {path}")
-            (header_len,) = struct.unpack("<Q", header_len_raw)
-            if SAFETENSORS_HEADER_LEN_BYTES + header_len > file_size:
+            (hdr_len,) = struct.unpack("<Q", raw_len)
+            if hdr_len > MAX_SAFETENSORS_HEADER_BYTES or SAFETENSORS_HEADER_LEN_BYTES + hdr_len > file_size:
                 raise ValueError(f"Invalid safetensors header length in: {path}")
-            header = json.loads(fp.read(header_len).decode("utf-8"))
+            header = json.loads(fp.read(hdr_len).decode("utf-8"))
 
-        data_base = SAFETENSORS_HEADER_LEN_BYTES + header_len
+        data_base = SAFETENSORS_HEADER_LEN_BYTES + hdr_len
         for name, meta in header.items():
             if name == "__metadata__":
                 continue
             dtype = meta["dtype"]
             shape = tuple(int(d) for d in meta["shape"])
             start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-            if start < 0 or end < start or data_base + end > file_size:
-                raise ValueError(f"Invalid data_offsets [{start}, {end}] for '{name}' in '{path}'")
-            if dtype in DTYPE_ITEMSIZE:
-                expected_bytes = math.prod(shape) * DTYPE_ITEMSIZE[dtype]
-                if (end - start) != expected_bytes:
-                    raise ValueError(
-                        f"Byte size mismatch for '{name}': offsets span {end - start}, "
-                        f"expected {expected_bytes} for {dtype} {shape}"
-                    )
+            if any(d < 0 for d in shape) or start < 0 or end < start or data_base + end > file_size:
+                raise ValueError(f"Invalid metadata for tensor '{name}' in '{path}'")
+            if dtype in DTYPE_ITEMSIZE and (end - start) != math.prod(shape) * DTYPE_ITEMSIZE[dtype]:
+                raise ValueError(f"Byte size mismatch for '{name}' in '{path}'")
             self._index[name] = (path, data_base, dtype, shape, start, end)
 
-    def keys(self) -> List[str]:
-        return list(self._index.keys())
+    def keys(self) -> list[str]:
+        return list(self._index)
 
     def has_key(self, name: str) -> bool:
         return name in self._index
 
     def resolve_gpt2_key(self, suffix: str) -> str:
         for prefix in GPT2_KEY_PREFIXES:
-            cand = f"{prefix}{suffix}"
-            if cand in self._index:
+            if (cand := f"{prefix}{suffix}") in self._index:
                 return cand
-        raise KeyError(
-            f"Tensor '{suffix}' not found in safetensors file. "
-            f"Sample available keys: {list(self._index.keys())[:8]}"
-        )
+        raise KeyError(f"Tensor '{suffix}' not found (available: {list(self._index)[:8]})")
 
-    def get_f32(self, name: str) -> Tuple[array.array, Tuple[int, ...]]:
-        """Load tensor `name` on demand and return (array('f'), shape)."""
+    def get_f32(self, name: str) -> tuple[array.array, tuple[int, ...]]:
         if name not in self._index:
             raise KeyError(f"Tensor '{name}' not found.")
-        path, data_base, dtype, shape, start, end = self._index[name]
+        path, base, dtype, shape, start, end = self._index[name]
         fp = self._handles.get(path)
         if fp is None or fp.closed:
-            fp = open(path, "rb")
-            self._handles[path] = fp
-        fp.seek(data_base + start)
+            fp = self._handles[path] = open(path, "rb")
+        fp.seek(base + start)
         raw = fp.read(end - start)
         if len(raw) != (end - start):
             raise IOError(f"Truncated read for tensor '{name}' in '{path}'")
         return bytes_to_f32_array(raw, dtype), shape
 
-    def get_gpt2_f32(self, suffix: str) -> Tuple[array.array, Tuple[int, ...]]:
+    def get_gpt2_f32(self, suffix: str) -> tuple[array.array, tuple[int, ...]]:
         return self.get_f32(self.resolve_gpt2_key(suffix))
