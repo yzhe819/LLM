@@ -110,9 +110,13 @@ typedef enum {
 /* Inference, BPE & threading constants */
 #define LLM_KV_CACHE_NUM_SLICES      11
 #define LLM_SAMPLER_FAST_TOPK_LIMIT  64
-#define LLM_ATTN_MAX_THREADS         8
+#define LLM_PARALLEL_MAX_THREADS     16
+#define LLM_PARALLEL_MIN_TOKENS      16
+#define LLM_PARALLEL_MIN_ELEMS       8192
+#define LLM_ATTN_BLAS_MIN_SEQ        32
 #define LLM_ATTN_THREAD_MIN_JOBS     2
 #define LLM_ATTN_THREAD_MIN_SEQ      32
+#define LLM_VEC_BLOCK_SIZE           256
 #define LLM_BPE_BYTE_VOCAB           256
 #define LLM_BPE_UNICODE_TABLE_SIZE   (2 * LLM_BPE_BYTE_VOCAB)
 #define LLM_BPE_HT_MIN_CAP           64

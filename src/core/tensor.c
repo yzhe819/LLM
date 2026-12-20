@@ -93,14 +93,14 @@ size_t tensor_fill_act_sizes(size_t act_sizes[NUM_ACTIVATION_TENSORS],
         btc,                                                        /* encoded            */
         l_btc, l_bt, l_bt,                                          /* ln1, mean, rstd    */
         checked_mul(l_btc, LLM_QKV_FACTOR), l_btc,                  /* qkv, atty          */
-        l_bnh_tt, l_bnh_tt,                                         /* preatt, att        */
+        bnh_tt, l_bnh_tt,                                           /* preatt (1L), att   */
         l_btc, l_btc,                                               /* attproj, residual2 */
         l_btc, l_bt, l_bt,                                          /* ln2, mean, rstd    */
         checked_mul(l_btc, LLM_MLP_EXPANSION),                      /* fch                */
         checked_mul(l_btc, LLM_MLP_EXPANSION),                      /* fch_gelu           */
         l_btc, l_btc,                                               /* fcproj, residual3  */
         btc, bt, bt,                                                /* lnf, mean, rstd    */
-        checked_mul(bt, Vp), checked_mul(bt, Vp), bt                /* logits, probs, loss*/
+        checked_mul(bt, Vp), bt                                     /* logits, losses     */
     };
     memcpy(act_sizes, sizes, sizeof(sizes));
     return sum_sizes(act_sizes, NUM_ACTIVATION_TENSORS);
@@ -113,7 +113,7 @@ float *tensor_alloc_acts(ActivationTensors *a, const size_t act_sizes[NUM_ACTIVA
         &a->attproj, &a->residual2, &a->ln2, &a->ln2_mean,
         &a->ln2_rstd, &a->fch, &a->fch_gelu, &a->fcproj,
         &a->residual3, &a->lnf, &a->lnf_mean, &a->lnf_rstd,
-        &a->logits, &a->probs, &a->losses
+        &a->logits, &a->losses
     };
     return tensor_alloc_arena(ptrs, act_sizes, NUM_ACTIVATION_TENSORS, NULL);
 }

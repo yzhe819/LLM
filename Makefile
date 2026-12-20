@@ -33,7 +33,7 @@ LLVM_PROFDATA := $(if $(filter Darwin,$(UNAME_S)),xcrun llvm-profdata,llvm-profd
 LLVM_COV      := $(if $(filter Darwin,$(UNAME_S)),xcrun llvm-cov,llvm-cov)
 
 CORE_SRCS := \
-	src/core/config.c src/core/signal_handler.c src/core/tensor.c src/core/utils.c \
+	src/core/config.c src/core/parallel.c src/core/signal_handler.c src/core/tensor.c src/core/utils.c \
 	src/nn/attention.c src/nn/cross_entropy.c src/nn/embedding.c src/nn/gelu.c \
 	src/nn/layernorm.c src/nn/matmul.c src/nn/residual.c \
 	src/model/kv_cache.c src/model/model.c \
@@ -45,7 +45,7 @@ MAIN_SRC := src/cli/main.c
 UNIT_TESTS := \
 	test_attention test_bpe test_checkpoint test_cli test_config test_cross_entropy \
 	test_dataloader test_embedding test_gelu test_kv_cache test_layernorm test_logger \
-	test_matmul test_model test_optimizer test_residual test_sampler \
+	test_matmul test_model test_optimizer test_parallel test_residual test_sampler \
 	test_signal_handler test_tensor test_tokenizer test_utils
 INTEGRATION_TESTS := test_train_resume
 
@@ -103,7 +103,7 @@ $(PARITY_BIN): tests/parity/gpt2_parity_runner.c $(CORE_OBJS) | $(TEST_DIR)
 	$(CC) $(CFLAGS) $< $(CORE_OBJS) -o $@ $(LDFLAGS)
 
 test-c: $(TEST_BINS)
-	@set -e; for bin in $(TEST_BINS); do ./$$bin; done; echo "\nALL 23 C UNITY TEST SUITES PASSED!"
+	@set -e; for bin in $(TEST_BINS); do ./$$bin; done; echo "\nALL 24 C UNITY TEST SUITES PASSED!"
 
 test-py: $(TARGET)
 	python3 tests/integration/test_tools.py
@@ -133,7 +133,7 @@ sanitize: | $(SAN_DIR)
 	done; \
 	$(CC) $(SAN_CFLAGS) tests/unit/test_main.c $$SAN_OBJS $(SAN_DIR)/main_lib.o $(SAN_DIR)/unity.o -o $(SAN_DIR)/test_main $(SAN_LDFLAGS); \
 	$(SAN_ENV) $(SAN_DIR)/test_main > /dev/null; \
-	echo "ALL 23 C UNITY SUITES PASSED UNDER SANITIZERS ($(SAN_FLAGS))!"
+	echo "ALL 24 C UNITY SUITES PASSED UNDER SANITIZERS ($(SAN_FLAGS))!"
 
 asan:
 	$(MAKE) SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" sanitize

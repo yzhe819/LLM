@@ -1,19 +1,33 @@
 #include "layers.h"
 #include "constants.h"
+#include "parallel.h"
+
 #include <float.h>
 #include <math.h>
-#ifdef USE_THREADS
-#include <pthread.h>
+#include <string.h>
+
+#if defined(USE_ACCELERATE)
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+#define LLM_USE_CBLAS 1
+#elif defined(USE_OPENBLAS)
+#include <cblas.h>
+#define LLM_USE_CBLAS 1
 #endif
 
 /*
- * Layer 4: Multi-Head Causal Self-Attention (optional lock-free pthread head pool)
+ * Layer 4: Multi-Head Causal Self-Attention
  *
  * For each (b, h) independently with head_dim hs = C / NH, scale = 1 / sqrt(hs):
  *   preatt[t, t2] = (Q[t] . K[t2]) * scale   for t2 <= t  (causal mask: t2 > t -> 0)
  *   att[t, :]     = softmax(preatt[t, 0..t])
  *   out[t, h]     = sum_{t2 <= t} att[t, t2] * V[t2, h]
+ *
  * Shapes: inp (B, T, 3*C) [Q|K|V], preatt/att (B, NH, T, T), out (B, T, C)
+ * Acceleration:
+ *   - Uses the persistent pthread pool across independent (b, h) heads.
+ *   - When BLAS is enabled and T >= LLM_ATTN_BLAS_MIN_SEQ, executes Q@K^T,
+ *     att@V, and the 4 backward GEMMs directly via strided cblas_sgemm (ld = 3*C).
  */
 
 enum {
@@ -22,32 +36,104 @@ enum {
     QKV_V = 2
 };
 
-/* Pointer into packed QKV tensor for batch `b`, time `t`, head `h`, and Q/K/V part. */
 static inline const float *qkv_ptr(const float *inp, int T, int C, int hs,
                                    int b, int t, int h, int part) {
-    size_t token_base = ((size_t)b * T + t) * (size_t)(LLM_QKV_FACTOR * C);
-    return inp + token_base + (size_t)part * C + (size_t)(h * hs);
+    size_t token_base = ((size_t)b * (size_t)T + (size_t)t) * (size_t)(LLM_QKV_FACTOR * C);
+    return inp + token_base + (size_t)part * (size_t)C + (size_t)(h * hs);
 }
 
 static inline float *qkv_ptr_mut(float *inp, int T, int C, int hs,
                                  int b, int t, int h, int part) {
-    size_t token_base = ((size_t)b * T + t) * (size_t)(LLM_QKV_FACTOR * C);
-    return inp + token_base + (size_t)part * C + (size_t)(h * hs);
+    size_t token_base = ((size_t)b * (size_t)T + (size_t)t) * (size_t)(LLM_QKV_FACTOR * C);
+    return inp + token_base + (size_t)part * (size_t)C + (size_t)(h * hs);
+}
+
+/* Row-wise causal softmax: normalizes scores[0..t] into weights[0..t], zeros [t+1..T). */
+static void causal_softmax_row(float *weights, const float *scores, int t, int T) {
+    int   len    = t + 1;
+    float maxval = scores[0];
+    for (int t2 = 1; t2 < len; t2++) {
+        if (scores[t2] > maxval) maxval = scores[t2];
+    }
+
+    float expsum = 0.0f;
+#if defined(USE_ACCELERATE)
+    if (len >= LLM_ATTN_BLAS_MIN_SEQ) {
+        for (int t2 = 0; t2 < len; t2++) {
+            weights[t2] = scores[t2] - maxval;
+        }
+        vvexpf(weights, weights, &len);
+        for (int t2 = 0; t2 < len; t2++) {
+            expsum += weights[t2];
+        }
+    } else
+#endif
+    {
+        for (int t2 = 0; t2 < len; t2++) {
+            float e = expf(scores[t2] - maxval);
+            weights[t2] = e;
+            expsum += e;
+        }
+    }
+
+    float inv_sum = (expsum > 0.0f) ? (1.0f / expsum) : 0.0f;
+    for (int t2 = 0; t2 < len; t2++) {
+        weights[t2] *= inv_sum;
+    }
+    if (len < T) {
+        memset(weights + len, 0, (size_t)(T - len) * sizeof(float));
+    }
+}
+
+/* Row-wise causal softmax backward: dpreatt[0..t] = att * (datt - dot), zeros [t+1..T). */
+static void causal_softmax_backward_row(float *dscores, const float *weights,
+                                        const float *dweights, int t, int T) {
+    int   len = t + 1;
+    float dot = 0.0f;
+    for (int t2 = 0; t2 < len; t2++) {
+        dot += weights[t2] * dweights[t2];
+    }
+    for (int t2 = 0; t2 < len; t2++) {
+        dscores[t2] = weights[t2] * (dweights[t2] - dot);
+    }
+    if (len < T) {
+        memset(dscores + len, 0, (size_t)(T - len) * sizeof(float));
+    }
 }
 
 static void attention_forward_head(float *out, float *preatt, float *att, const float *inp,
                                    int T, int C, int NH, int b, int h) {
-    int hs = C / NH;
+    int   hs    = C / NH;
     float scale = 1.0f / sqrtf((float)hs);
+    size_t head_mat_off = ((size_t)b * (size_t)NH + (size_t)h) * (size_t)T * (size_t)T;
+    float *preatt_head  = preatt + head_mat_off;
+    float *att_head     = att + head_mat_off;
+
+#ifdef LLM_USE_CBLAS
+    if (T >= LLM_ATTN_BLAS_MIN_SEQ) {
+        int ld_qkv = LLM_QKV_FACTOR * C;
+        const float *q_head = qkv_ptr(inp, T, C, hs, b, 0, h, QKV_Q);
+        const float *k_head = qkv_ptr(inp, T, C, hs, b, 0, h, QKV_K);
+        const float *v_head = qkv_ptr(inp, T, C, hs, b, 0, h, QKV_V);
+        float       *o_head = out + (size_t)b * (size_t)T * (size_t)C + (size_t)(h * hs);
+
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                    T, T, hs, scale, q_head, ld_qkv, k_head, ld_qkv, 0.0f, preatt_head, T);
+        for (int t = 0; t < T; t++) {
+            causal_softmax_row(att_head + (size_t)t * (size_t)T,
+                               preatt_head + (size_t)t * (size_t)T, t, T);
+        }
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                    T, hs, T, 1.0f, att_head, T, v_head, ld_qkv, 0.0f, o_head, C);
+        return;
+    }
+#endif
 
     for (int t = 0; t < T; t++) {
-        const float *query = qkv_ptr(inp, T, C, hs, b, t, h, QKV_Q);
-        size_t att_offset  = (((size_t)b * NH + h) * T + t) * T;
-        float *scores      = preatt + att_offset;
-        float *weights     = att + att_offset;
+        const float *query   = qkv_ptr(inp, T, C, hs, b, t, h, QKV_Q);
+        float       *scores  = preatt_head + (size_t)t * (size_t)T;
+        float       *weights = att_head + (size_t)t * (size_t)T;
 
-        /* 1. Scaled dot-product scores Q[t] · K[0..t] */
-        float maxval = -FLT_MAX;
         for (int t2 = 0; t2 <= t; t2++) {
             const float *key = qkv_ptr(inp, T, C, hs, b, t2, h, QKV_K);
             float dot = 0.0f;
@@ -55,28 +141,12 @@ static void attention_forward_head(float *out, float *preatt, float *att, const 
                 dot += query[i] * key[i];
             }
             scores[t2] = dot * scale;
-            if (scores[t2] > maxval) maxval = scores[t2];
         }
 
-        /* 2. Causal softmax over [0..t] (future positions strictly zero) */
-        float expsum = 0.0f;
-        for (int t2 = 0; t2 <= t; t2++) {
-            weights[t2] = expf(scores[t2] - maxval);
-            expsum += weights[t2];
-        }
-        float inv_sum = (expsum == 0.0f) ? 0.0f : (1.0f / expsum);
-        for (int t2 = 0; t2 <= t; t2++) {
-            weights[t2] *= inv_sum;
-        }
-        for (int t2 = t + 1; t2 < T; t2++) {
-            weights[t2] = 0.0f;
-        }
+        causal_softmax_row(weights, scores, t, T);
 
-        /* 3. Weighted sum of values V[0..t] */
-        float *out_head = out + ((size_t)b * T + t) * C + (size_t)(h * hs);
-        for (int i = 0; i < hs; i++) {
-            out_head[i] = 0.0f;
-        }
+        float *out_head = out + ((size_t)b * (size_t)T + (size_t)t) * (size_t)C + (size_t)(h * hs);
+        memset(out_head, 0, (size_t)hs * sizeof(float));
         for (int t2 = 0; t2 <= t; t2++) {
             const float *val = qkv_ptr(inp, T, C, hs, b, t2, h, QKV_V);
             float w = weights[t2];
@@ -90,21 +160,58 @@ static void attention_forward_head(float *out, float *preatt, float *att, const 
 static void attention_backward_head(float *dinp, float *dpreatt, float *datt,
                                     const float *dout, const float *inp, const float *att,
                                     int T, int C, int NH, int b, int h) {
-    int hs = C / NH;
-    float scale = 1.0f / sqrtf((float)hs);
+    int    hs           = C / NH;
+    float  scale        = 1.0f / sqrtf((float)hs);
+    size_t head_mat_off = ((size_t)b * (size_t)NH + (size_t)h) * (size_t)T * (size_t)T;
+    const float *att_head     = att + head_mat_off;
+    float       *datt_head    = datt + head_mat_off;
+    float       *dpreatt_head = dpreatt + head_mat_off;
+
+#ifdef LLM_USE_CBLAS
+    if (T >= LLM_ATTN_BLAS_MIN_SEQ) {
+        int ld_qkv = LLM_QKV_FACTOR * C;
+        const float *q_head    = qkv_ptr(inp, T, C, hs, b, 0, h, QKV_Q);
+        const float *k_head    = qkv_ptr(inp, T, C, hs, b, 0, h, QKV_K);
+        const float *v_head    = qkv_ptr(inp, T, C, hs, b, 0, h, QKV_V);
+        const float *dout_head = dout + (size_t)b * (size_t)T * (size_t)C + (size_t)(h * hs);
+        float       *dq_head   = qkv_ptr_mut(dinp, T, C, hs, b, 0, h, QKV_Q);
+        float       *dk_head   = qkv_ptr_mut(dinp, T, C, hs, b, 0, h, QKV_K);
+        float       *dv_head   = qkv_ptr_mut(dinp, T, C, hs, b, 0, h, QKV_V);
+
+        /* Stage 3 backward: datt = dout @ V^T, dV += att^T @ dout */
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                    T, T, hs, 1.0f, dout_head, C, v_head, ld_qkv, 0.0f, datt_head, T);
+        cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                    T, hs, T, 1.0f, att_head, T, dout_head, C, 1.0f, dv_head, ld_qkv);
+
+        /* Stage 2 backward: causal softmax gradient (upper triangle strictly zeroed) */
+        for (int t = 0; t < T; t++) {
+            size_t row_off = (size_t)t * (size_t)T;
+            causal_softmax_backward_row(dpreatt_head + row_off,
+                                        att_head + row_off,
+                                        datt_head + row_off, t, T);
+        }
+
+        /* Stage 1 backward: dQ += scale * dpreatt @ K, dK += scale * dpreatt^T @ Q */
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                    T, hs, T, scale, dpreatt_head, T, k_head, ld_qkv, 1.0f, dq_head, ld_qkv);
+        cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                    T, hs, T, scale, dpreatt_head, T, q_head, ld_qkv, 1.0f, dk_head, ld_qkv);
+        return;
+    }
+#endif
 
     for (int t = 0; t < T; t++) {
-        size_t att_offset     = (((size_t)b * NH + h) * T + t) * T;
-        const float *weights  = att + att_offset;
-        const float *dout_h   = dout + ((size_t)b * T + t) * C + (size_t)(h * hs);
-        float       *dweights = datt + att_offset;
-        float       *dscores  = dpreatt + att_offset;
+        size_t       row_off  = (size_t)t * (size_t)T;
+        const float *weights  = att_head + row_off;
+        const float *dout_h   = dout + ((size_t)b * (size_t)T + (size_t)t) * (size_t)C + (size_t)(h * hs);
+        float       *dweights = datt_head + row_off;
+        float       *dscores  = dpreatt_head + row_off;
 
-        /* Stage 3 backward: weighted sum of values */
         for (int t2 = 0; t2 <= t; t2++) {
             const float *val  = qkv_ptr(inp, T, C, hs, b, t2, h, QKV_V);
             float       *dval = qkv_ptr_mut(dinp, T, C, hs, b, t2, h, QKV_V);
-            float w = weights[t2];
+            float w  = weights[t2];
             float dw = 0.0f;
             for (int i = 0; i < hs; i++) {
                 dw      += val[i] * dout_h[i];
@@ -113,16 +220,8 @@ static void attention_backward_head(float *dinp, float *dpreatt, float *datt,
             dweights[t2] = dw;
         }
 
-        /* Stage 2 backward: O(T) causal softmax gradient */
-        float dot = 0.0f;
-        for (int t2 = 0; t2 <= t; t2++) {
-            dot += weights[t2] * dweights[t2];
-        }
-        for (int t2 = 0; t2 <= t; t2++) {
-            dscores[t2] = weights[t2] * (dweights[t2] - dot);
-        }
+        causal_softmax_backward_row(dscores, weights, dweights, t, T);
 
-        /* Stage 1 backward: scaled Q · K^T */
         const float *query  = qkv_ptr(inp, T, C, hs, b, t, h, QKV_Q);
         float       *dquery = qkv_ptr_mut(dinp, T, C, hs, b, t, h, QKV_Q);
         for (int t2 = 0; t2 <= t; t2++) {
@@ -137,115 +236,73 @@ static void attention_backward_head(float *dinp, float *dpreatt, float *datt,
     }
 }
 
-#ifdef USE_THREADS
 typedef struct {
-    int is_backward;
-    int start_job;
-    int end_job;
-    int T;
-    int C;
-    int NH;
-    float *out;
-    float *preatt;
-    float *att;
-    float *dinp;
-    float *dpreatt;
-    float *datt;
+    int          is_backward;
+    int          T;
+    int          C;
+    int          NH;
+    float       *out;
+    float       *preatt;
+    float       *att;
+    float       *dinp;
+    float       *dpreatt;
+    float       *datt;
     const float *dout;
     const float *inp;
     const float *att_const;
-} AttnJob;
+} AttnCtx;
 
-static void *attention_worker(void *arg) {
-    AttnJob *job = (AttnJob *)arg;
-    for (int idx = job->start_job; idx < job->end_job; idx++) {
-        int b = idx / job->NH;
-        int h = idx % job->NH;
-        if (job->is_backward) {
-            attention_backward_head(job->dinp, job->dpreatt, job->datt,
-                                    job->dout, job->inp, job->att_const,
-                                    job->T, job->C, job->NH, b, h);
+static void attention_range_worker(size_t start, size_t end, int worker_id, void *raw_ctx) {
+    (void)worker_id;
+    const AttnCtx *ctx = (const AttnCtx *)raw_ctx;
+    for (size_t idx = start; idx < end; idx++) {
+        int b = (int)(idx / (size_t)ctx->NH);
+        int h = (int)(idx % (size_t)ctx->NH);
+        if (ctx->is_backward) {
+            attention_backward_head(ctx->dinp, ctx->dpreatt, ctx->datt,
+                                    ctx->dout, ctx->inp, ctx->att_const,
+                                    ctx->T, ctx->C, ctx->NH, b, h);
         } else {
-            attention_forward_head(job->out, job->preatt, job->att, job->inp,
-                                   job->T, job->C, job->NH, b, h);
+            attention_forward_head(ctx->out, ctx->preatt, ctx->att, ctx->inp,
+                                   ctx->T, ctx->C, ctx->NH, b, h);
         }
     }
-    return NULL;
 }
 
-static void dispatch_attention(const AttnJob *proto, int total_jobs) {
-    int n_threads = (total_jobs < LLM_ATTN_MAX_THREADS) ? total_jobs : LLM_ATTN_MAX_THREADS;
-    int chunk = (total_jobs + n_threads - 1) / n_threads;
-
-    pthread_t threads[LLM_ATTN_MAX_THREADS];
-    AttnJob   args[LLM_ATTN_MAX_THREADS];
-
-    /* Calling thread runs chunk 0; worker threads run remaining chunks. */
-    AttnJob main_job = *proto;
-    main_job.start_job = 0;
-    main_job.end_job = (chunk < total_jobs) ? chunk : total_jobs;
-
-    int spawned = 0;
-    for (int i = 1; i < n_threads && i * chunk < total_jobs; i++) {
-        int start = i * chunk;
-        int end = start + chunk;
-        if (end > total_jobs) end = total_jobs;
-
-        args[spawned] = *proto;
-        args[spawned].start_job = start;
-        args[spawned].end_job = end;
-        if (pthread_create(&threads[spawned], NULL, attention_worker, &args[spawned]) == 0) {
-            spawned++;
-        } else {
-            attention_worker(&args[spawned]);
-        }
-    }
-
-    attention_worker(&main_job);
-    for (int i = 0; i < spawned; i++) {
-        pthread_join(threads[i], NULL);
-    }
-}
+static int should_parallelize_heads(int total_jobs, int T) {
+#if defined(USE_OPENBLAS)
+    /* Avoid nested thread oversubscription when OpenBLAS handles multi-threaded GEMM. */
+    if (T >= LLM_ATTN_BLAS_MIN_SEQ) return 0;
 #endif
+    return total_jobs >= LLM_ATTN_THREAD_MIN_JOBS && T >= LLM_ATTN_THREAD_MIN_SEQ;
+}
 
 void attention_forward(float *out, float *preatt, float *att, const float *inp,
                        int B, int T, int C, int NH) {
-#ifdef USE_THREADS
     int total_jobs = B * NH;
-    if (total_jobs >= LLM_ATTN_THREAD_MIN_JOBS && T >= LLM_ATTN_THREAD_MIN_SEQ) {
-        AttnJob proto = {
-            .is_backward = 0, .T = T, .C = C, .NH = NH,
-            .out = out, .preatt = preatt, .att = att, .inp = inp
-        };
-        dispatch_attention(&proto, total_jobs);
-        return;
-    }
-#endif
-    for (int b = 0; b < B; b++) {
-        for (int h = 0; h < NH; h++) {
-            attention_forward_head(out, preatt, att, inp, T, C, NH, b, h);
-        }
+    AttnCtx ctx = {
+        .is_backward = 0, .T = T, .C = C, .NH = NH,
+        .out = out, .preatt = preatt, .att = att, .inp = inp
+    };
+    if (should_parallelize_heads(total_jobs, T)) {
+        llm_parallel_for((size_t)total_jobs, 1, attention_range_worker, &ctx);
+    } else {
+        attention_range_worker(0, (size_t)total_jobs, 0, &ctx);
     }
 }
 
 void attention_backward(float *dinp, float *dpreatt, float *datt,
                         const float *dout, const float *inp, const float *att,
                         int B, int T, int C, int NH) {
-#ifdef USE_THREADS
     int total_jobs = B * NH;
-    if (total_jobs >= LLM_ATTN_THREAD_MIN_JOBS && T >= LLM_ATTN_THREAD_MIN_SEQ) {
-        AttnJob proto = {
-            .is_backward = 1, .T = T, .C = C, .NH = NH,
-            .dinp = dinp, .dpreatt = dpreatt, .datt = datt,
-            .dout = dout, .inp = inp, .att_const = att
-        };
-        dispatch_attention(&proto, total_jobs);
-        return;
-    }
-#endif
-    for (int b = 0; b < B; b++) {
-        for (int h = 0; h < NH; h++) {
-            attention_backward_head(dinp, dpreatt, datt, dout, inp, att, T, C, NH, b, h);
-        }
+    AttnCtx ctx = {
+        .is_backward = 1, .T = T, .C = C, .NH = NH,
+        .dinp = dinp, .dpreatt = dpreatt, .datt = datt,
+        .dout = dout, .inp = inp, .att_const = att
+    };
+    if (should_parallelize_heads(total_jobs, T)) {
+        llm_parallel_for((size_t)total_jobs, 1, attention_range_worker, &ctx);
+    } else {
+        attention_range_worker(0, (size_t)total_jobs, 0, &ctx);
     }
 }

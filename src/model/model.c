@@ -8,6 +8,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(USE_ACCELERATE)
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+#define LLM_USE_CBLAS 1
+#elif defined(USE_OPENBLAS)
+#include <cblas.h>
+#define LLM_USE_CBLAS 1
+#endif
+
 /*
  * GPT-2 Transformer Model Lifecycle (karpathy/llm.c compatible)
  *
@@ -79,7 +88,7 @@ static LayerActs slice_acts(ActivationTensors a, int layer, size_t bt, size_t C,
         .ln1_rstd  = a.ln1_rstd  + idx * bt,
         .qkv       = a.qkv       + idx * LLM_QKV_FACTOR * btc,
         .atty      = a.atty      + idx * btc,
-        .preatt    = a.preatt    + idx * bnh_tt,
+        .preatt    = a.preatt, /* Reused per-layer scratch (backward never reads preatt) */
         .att       = a.att       + idx * bnh_tt,
         .attproj   = a.attproj   + idx * btc,
         .residual2 = a.residual2 + idx * btc,
@@ -105,51 +114,92 @@ static void fill_const(float *dst, size_t n, float val) {
     }
 }
 
-/* Single-token causal attention against cached K/V[0..pos] for one transformer block. */
+/*
+ * Single-token causal attention against head-major KV cache (L, NH, maxT, hs).
+ * Each head's cached K[0..pos] and V[0..pos] are contiguous (pos+1, hs) matrices,
+ * enabling cache-line sequential scans and direct cblas_sgemv acceleration.
+ */
 static void kv_attention_step(KVCache *cache, int layer, int pos) {
-    int maxT = cache->config.max_seq_len;
-    int NH   = cache->config.num_heads;
-    int C    = cache->config.channels;
-    int hs   = C / NH;
+    int   maxT  = cache->config.max_seq_len;
+    int   NH    = cache->config.num_heads;
+    int   C     = cache->config.channels;
+    int   hs    = C / NH;
+    int   len   = pos + 1;
     float scale = 1.0f / sqrtf((float)hs);
 
-    float *k_layer = cache->k_cache + (size_t)layer * maxT * C;
-    float *v_layer = cache->v_cache + (size_t)layer * maxT * C;
-
-    /* Append this token's K and V vectors at index `pos` */
-    memcpy(k_layer + (size_t)pos * C, cache->qkv + C,     (size_t)C * sizeof(float));
-    memcpy(v_layer + (size_t)pos * C, cache->qkv + 2 * C, (size_t)C * sizeof(float));
+    size_t head_stride = (size_t)maxT * (size_t)hs;
+    size_t layer_base  = (size_t)layer * (size_t)NH * head_stride;
+    float *k_layer     = cache->k_cache + layer_base;
+    float *v_layer     = cache->v_cache + layer_base;
 
     for (int h = 0; h < NH; h++) {
         const float *query = cache->qkv + (size_t)(h * hs);
+        const float *k_new = cache->qkv + (size_t)C + (size_t)(h * hs);
+        const float *v_new = cache->qkv + (size_t)(2 * C) + (size_t)(h * hs);
 
-        float maxval = -FLT_MAX;
-        for (int t2 = 0; t2 <= pos; t2++) {
-            const float *key = k_layer + (size_t)t2 * C + (size_t)(h * hs);
+        float *k_head = k_layer + (size_t)h * head_stride;
+        float *v_head = v_layer + (size_t)h * head_stride;
+        memcpy(k_head + (size_t)pos * (size_t)hs, k_new, (size_t)hs * sizeof(float));
+        memcpy(v_head + (size_t)pos * (size_t)hs, v_new, (size_t)hs * sizeof(float));
+
+        float *scores = cache->att_scores;
+#ifdef LLM_USE_CBLAS
+        cblas_sgemv(CblasRowMajor, CblasNoTrans,
+                    len, hs, scale, k_head, hs, query, 1, 0.0f, scores, 1);
+#else
+        for (int t2 = 0; t2 < len; t2++) {
+            const float *key = k_head + (size_t)t2 * (size_t)hs;
             float dot = 0.0f;
             for (int i = 0; i < hs; i++) {
                 dot += query[i] * key[i];
             }
-            cache->att_scores[t2] = dot * scale;
-            if (cache->att_scores[t2] > maxval) maxval = cache->att_scores[t2];
+            scores[t2] = dot * scale;
+        }
+#endif
+
+        float maxval = scores[0];
+        for (int t2 = 1; t2 < len; t2++) {
+            if (scores[t2] > maxval) maxval = scores[t2];
         }
 
         float expsum = 0.0f;
-        for (int t2 = 0; t2 <= pos; t2++) {
-            cache->att_scores[t2] = expf(cache->att_scores[t2] - maxval);
-            expsum += cache->att_scores[t2];
-        }
-        float inv_sum = (expsum > 0.0f) ? (1.0f / expsum) : 0.0f;
-
-        float *out_head = cache->atty + (size_t)(h * hs);
-        memset(out_head, 0, (size_t)hs * sizeof(float));
-        for (int t2 = 0; t2 <= pos; t2++) {
-            const float *val = v_layer + (size_t)t2 * C + (size_t)(h * hs);
-            float weight = cache->att_scores[t2] * inv_sum;
-            for (int i = 0; i < hs; i++) {
-                out_head[i] += weight * val[i];
+#if defined(USE_ACCELERATE)
+        if (len >= LLM_ATTN_BLAS_MIN_SEQ) {
+            for (int t2 = 0; t2 < len; t2++) {
+                scores[t2] -= maxval;
+            }
+            vvexpf(scores, scores, &len);
+            for (int t2 = 0; t2 < len; t2++) {
+                expsum += scores[t2];
+            }
+        } else
+#endif
+        {
+            for (int t2 = 0; t2 < len; t2++) {
+                scores[t2] = expf(scores[t2] - maxval);
+                expsum += scores[t2];
             }
         }
+
+        float inv_sum = (expsum > 0.0f) ? (1.0f / expsum) : 0.0f;
+        for (int t2 = 0; t2 < len; t2++) {
+            scores[t2] *= inv_sum;
+        }
+
+        float *out_head = cache->atty + (size_t)(h * hs);
+#ifdef LLM_USE_CBLAS
+        cblas_sgemv(CblasRowMajor, CblasTrans,
+                    len, hs, 1.0f, v_head, hs, scores, 1, 0.0f, out_head, 1);
+#else
+        memset(out_head, 0, (size_t)hs * sizeof(float));
+        for (int t2 = 0; t2 < len; t2++) {
+            const float *val = v_head + (size_t)t2 * (size_t)hs;
+            float w = scores[t2];
+            for (int i = 0; i < hs; i++) {
+                out_head[i] += w * val[i];
+            }
+        }
+#endif
     }
 }
 
@@ -277,10 +327,9 @@ int gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int 
                       last_res, model->params.lnfw, model->params.lnfb, B, T, C);
     matmul_forward(model->acts.logits, model->acts.lnf, model->params.wte, NULL, B, T, C, Vp);
 
-    /* 4. Optional softmax + cross-entropy loss */
+    /* 4. Fused cross-entropy loss directly from logits (no probs buffer needed) */
     if (targets) {
-        softmax_forward(model->acts.probs, model->acts.logits, B, T, V, Vp);
-        crossentropy_forward(model->acts.losses, model->acts.probs, targets, B, T, Vp);
+        crossentropy_logits_forward(model->acts.losses, model->acts.logits, targets, B, T, V, Vp);
         float loss_sum = 0.0f;
         for (size_t i = 0; i < bt; i++) {
             loss_sum += model->acts.losses[i];
@@ -346,9 +395,6 @@ void gpt2_zero_grad(GPT2 *model) {
     if (model->grads_memory) {
         memset(model->grads_memory, 0, model->num_parameters * sizeof(float));
     }
-    if (model->grads_acts_memory) {
-        memset(model->grads_acts_memory, 0, model->num_grad_acts * sizeof(float));
-    }
 }
 
 int gpt2_backward(GPT2 *model) {
@@ -369,7 +415,6 @@ int gpt2_backward(GPT2 *model) {
         model->grads_acts_memory = tensor_alloc_grad_acts(
             &model->grads_acts, model->config, B, T, &model->num_grad_acts);
     }
-    memset(model->grads_acts_memory, 0, model->num_grad_acts * sizeof(float));
 
     GradActivationTensors g = model->grads_acts;
     size_t bt            = (size_t)B * (size_t)T;
@@ -377,10 +422,14 @@ int gpt2_backward(GPT2 *model) {
     size_t bnh_tt        = (size_t)B * (size_t)NH * (size_t)T * (size_t)T;
     size_t scratch_bytes = (size_t)(g.dresidual3 - g.dresidual_in) * sizeof(float);
 
-    /* 1. Loss + LM head + final LayerNorm backward */
+    /* Clear only buffers accumulated into before the layer loop (dlogits is overwritten). */
+    memset(g.dlnf,       0, btc * sizeof(float));
+    memset(g.dresidual3, 0, btc * sizeof(float));
+
+    /* 1. Fused loss + LM head + final LayerNorm backward */
     fill_const(g.dlosses, bt, 1.0f / (float)bt);
-    crossentropy_softmax_backward(g.dlogits, g.dlosses, model->acts.probs, model->targets,
-                                  B, T, V, Vp);
+    crossentropy_logits_backward(g.dlogits, g.dlosses, model->acts.logits, model->targets,
+                                 B, T, V, Vp);
     matmul_backward(g.dlnf, model->grads.wte, NULL, g.dlogits, model->acts.lnf,
                     model->params.wte, B, T, C, Vp);
     layernorm_backward(g.dresidual3, model->grads.lnfw, model->grads.lnfb,

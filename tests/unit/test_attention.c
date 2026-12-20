@@ -142,6 +142,31 @@ static void test_attention_multithreaded_path_forward_and_backward(void) {
         TEST_ASSERT_FLOAT_IS_FINITE(dinp[i]);
     }
 
+    /* Spot-check BLAS + parallel backward gradients against central finite differences. */
+    float *tmp_out = CALLOC_CHECK(out_n, sizeof(float));
+    float *tmp_pre = CALLOC_CHECK(att_n, sizeof(float));
+    float *tmp_att = CALLOC_CHECK(att_n, sizeof(float));
+    const float eps = 1e-3f;
+    size_t step = in_n / 8;
+    for (size_t idx = 0; idx < in_n; idx += step) {
+        float orig = inp[idx];
+
+        inp[idx] = orig + eps;
+        attention_forward(tmp_out, tmp_pre, tmp_att, inp, B, T, C, NH);
+        float lp = test_dot_loss(tmp_out, dout, (int)out_n);
+
+        inp[idx] = orig - eps;
+        attention_forward(tmp_out, tmp_pre, tmp_att, inp, B, T, C, NH);
+        float lm = test_dot_loss(tmp_out, dout, (int)out_n);
+
+        inp[idx] = orig;
+        float num = (lp - lm) / (2.0f * eps);
+        TEST_ASSERT_FLOAT_WITHIN(3e-3f, num, dinp[idx]);
+    }
+
+    free(tmp_out);
+    free(tmp_pre);
+    free(tmp_att);
     free(inp);
     free(out);
     free(pre);

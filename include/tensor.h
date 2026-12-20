@@ -28,33 +28,36 @@ typedef struct {
     float *lnfb;     /* (C)             Final LayerNorm biases             */
 } ParameterTensors;
 
-#define NUM_ACTIVATION_TENSORS 23
+#define NUM_ACTIVATION_TENSORS 22
 
-/* Forward activations cached for backpropagation (one contiguous float arena). */
+/*
+ * Forward activations cached for backpropagation (one contiguous float arena).
+ * `preatt` is reused across layers (backward only needs `att`), and softmax
+ * probabilities are fused into cross-entropy rather than stored as (B, T, Vp).
+ */
 typedef struct {
-    float *encoded;   /* (B, T, C)          Token + position embeddings */
-    float *ln1;       /* (L, B, T, C)       LayerNorm 1 output          */
-    float *ln1_mean;  /* (L, B, T)          LayerNorm 1 mean            */
-    float *ln1_rstd;  /* (L, B, T)          LayerNorm 1 inv-std         */
-    float *qkv;       /* (L, B, T, 3*C)     Projected Q, K, V           */
-    float *atty;      /* (L, B, T, C)       Attention output            */
-    float *preatt;    /* (L, B, NH, T, T)   Pre-softmax scores          */
-    float *att;       /* (L, B, NH, T, T)   Attention probabilities     */
-    float *attproj;   /* (L, B, T, C)       Attention projection        */
-    float *residual2; /* (L, B, T, C)       Residual after attention    */
-    float *ln2;       /* (L, B, T, C)       LayerNorm 2 output          */
-    float *ln2_mean;  /* (L, B, T)          LayerNorm 2 mean            */
-    float *ln2_rstd;  /* (L, B, T)          LayerNorm 2 inv-std         */
-    float *fch;       /* (L, B, T, 4*C)     MLP hidden pre-GELU         */
-    float *fch_gelu;  /* (L, B, T, 4*C)     MLP hidden post-GELU        */
-    float *fcproj;    /* (L, B, T, C)       MLP down-projection         */
-    float *residual3; /* (L, B, T, C)       Residual after MLP          */
-    float *lnf;       /* (B, T, C)          Final LayerNorm output      */
-    float *lnf_mean;  /* (B, T)             Final LayerNorm mean        */
-    float *lnf_rstd;  /* (B, T)             Final LayerNorm inv-std     */
-    float *logits;    /* (B, T, Vp)         Vocabulary logits           */
-    float *probs;     /* (B, T, Vp)         Softmax probabilities       */
-    float *losses;    /* (B, T)             Per-token loss              */
+    float *encoded;   /* (B, T, C)          Token + position embeddings     */
+    float *ln1;       /* (L, B, T, C)       LayerNorm 1 output              */
+    float *ln1_mean;  /* (L, B, T)          LayerNorm 1 mean                */
+    float *ln1_rstd;  /* (L, B, T)          LayerNorm 1 inv-std             */
+    float *qkv;       /* (L, B, T, 3*C)     Projected Q, K, V               */
+    float *atty;      /* (L, B, T, C)       Attention output                */
+    float *preatt;    /* (B, NH, T, T)      Per-layer pre-softmax scratch   */
+    float *att;       /* (L, B, NH, T, T)   Attention probabilities         */
+    float *attproj;   /* (L, B, T, C)       Attention projection            */
+    float *residual2; /* (L, B, T, C)       Residual after attention        */
+    float *ln2;       /* (L, B, T, C)       LayerNorm 2 output              */
+    float *ln2_mean;  /* (L, B, T)          LayerNorm 2 mean                */
+    float *ln2_rstd;  /* (L, B, T)          LayerNorm 2 inv-std             */
+    float *fch;       /* (L, B, T, 4*C)     MLP hidden pre-GELU             */
+    float *fch_gelu;  /* (L, B, T, 4*C)     MLP hidden post-GELU            */
+    float *fcproj;    /* (L, B, T, C)       MLP down-projection             */
+    float *residual3; /* (L, B, T, C)       Residual after MLP              */
+    float *lnf;       /* (B, T, C)          Final LayerNorm output          */
+    float *lnf_mean;  /* (B, T)             Final LayerNorm mean            */
+    float *lnf_rstd;  /* (B, T)             Final LayerNorm inv-std         */
+    float *logits;    /* (B, T, Vp)         Vocabulary logits               */
+    float *losses;    /* (B, T)             Per-token cross-entropy loss    */
 } ActivationTensors;
 
 #define NUM_GRAD_ACT_TENSORS 16

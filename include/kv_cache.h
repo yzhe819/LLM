@@ -11,7 +11,7 @@ typedef struct {
     float     *memory;      /* Owning contiguous float arena          */
     size_t     total_floats;
 
-    /* Layer KV caches: each (L, maxT, C) */
+    /* Layer KV caches stored head-major: (L, NH, maxT, hs) for contiguous head scans */
     float     *k_cache;
     float     *v_cache;
 

@@ -42,4 +42,11 @@ void        crossentropy_softmax_backward(float *dlogits, const float *dlosses,
                                           const float *probs, const int *targets,
                                           int B, int T, int V, int Vp);
 
+/* Memory-saving fused logits -> loss / dlogits paths (no (B, T, Vp) probs buffer needed). */
+void        crossentropy_logits_forward(float *losses, const float *logits, const int *targets,
+                                        int B, int T, int V, int Vp);
+void        crossentropy_logits_backward(float *dlogits, const float *dlosses,
+                                         const float *logits, const int *targets,
+                                         int B, int T, int V, int Vp);
+
 #endif /* LLM_LAYERS_H */
