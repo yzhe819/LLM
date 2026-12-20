@@ -17,58 +17,40 @@
 
 ---
 
-## 两分钟上手体验
+## 快速开始
 
-### 1. 编译
-
-```bash
-make                # macOS 自动启用 Accelerate 加速；Linux 可使用 `make USE_OPENBLAS=1`
-```
-
-### 2. 用自带示例文本开始训练
+### 方式一：用自带示例文本训练迷你模型
 
 ```bash
-# 将示例文本转换为训练数据
+# 编译、转换示例文本并开始训练（随时按 Ctrl+C 安全暂停并自动保存进度）
+make
 python3 tools/prepare_dataset.py --input data/sample.txt --out-dir data/sample_byte
-
-# 开始训练（随时按 Ctrl+C 安全暂停保存；支持多分片通配符、--shuffle 洗牌、--grad-accum 梯度累积与 --log-file CSV 日志）
-./llm train --config configs/default.conf --init-scratch \
-    --train-data data/sample_byte/train.bin \
-    --tokenizer data/sample_byte/tokenizer.bin \
-    --shuffle --grad-accum 2 --log-file checkpoints/train.csv \
-    --steps 0 --checkpoint checkpoints/sample.ckpt
+./llm train --init-scratch --train-data data/sample_byte/train.bin --steps 0
 ```
 
-想继续训练？直接从上次停下的地方恢复：
+下次想继续训练，或者直接让模型续写文本：
 
 ```bash
-./llm train --resume checkpoints/sample.ckpt \
-    --train-data data/sample_byte/train.bin \
-    --steps 200 --checkpoint checkpoints/sample.ckpt
+# 从上次保存的进度无缝续训
+./llm train --resume checkpoints/latest.ckpt --train-data data/sample_byte/train.bin --steps 200
+
+# 生成文本
+./llm generate --model checkpoints/latest.ckpt --tokenizer data/sample_byte/tokenizer.bin --prompt "Once upon a time"
 ```
 
-### 3. 让模型生成文本
+### 方式二：直接运行预训练 GPT-2
 
 ```bash
-./llm generate --model checkpoints/sample.ckpt \
-    --tokenizer data/sample_byte/tokenizer.bin \
-    --prompt "Once upon a time"
-```
-
-### 或者直接体验预训练 GPT-2
-
-```bash
-# 自动下载并转换 OpenAI GPT-2（仅依赖系统自带 Python）
+# 编译、拉取 OpenAI GPT-2（仅用系统自带 Python）并生成文本
+make
 python3 tools/import_online_model.py --hf-model gpt2 --out-dir models/gpt2
-
-# 让 GPT-2 续写文本
 ./llm generate --model models/gpt2/model.bin \
     --tokenizer models/gpt2/tokenizer.bin \
     --merges models/gpt2/raw/merges.txt \
     --prompt "The meaning of life is"
 ```
 
-> 如果你本地已有模型文件夹或 `.safetensors` 文件，可运行 `python3 tools/import_local_model.py --input <路径> --out-dir models/my_model` 导入。
+> **提示**：macOS 自动启用 Accelerate 加速，Linux 可用 `make USE_OPENBLAS=1`。本地已有模型目录或 `.safetensors` 文件时，运行 `python3 tools/import_local_model.py --input <路径>` 即可导入。默认参数见 [`configs/default.conf`](./configs/default.conf)，更多选项（`--shuffle`、`--grad-accum`、`--log-file`、多分片通配符等）见 `./llm --help`。
 
 ---
 

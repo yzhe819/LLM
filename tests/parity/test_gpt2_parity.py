@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""
-Independent FP64 OpenAI/HuggingFace GPT-2 Numerical Parity Test.
-
-Implements exact OpenAI/HF GPT-2 math (with Conv1D weight convention) from
-scratch in pure Python FP64, exports a real `.safetensors` + `config.json` +
-`vocab.json` + `merges.txt`, imports via `tools/import_local_model.py`, runs
-the C engine (full forward + KV-cache incremental forward + pure-C BPE), and
-verifies exact numerical parity (< 1e-5 logit error & 100% identical BPE tokens).
-"""
+"""Independent FP64 OpenAI/HF GPT-2 numerical parity check (full forward, KV cache, pure-C BPE)."""
 
 from __future__ import annotations
 
@@ -24,266 +16,150 @@ import tempfile
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TOOLS_DIR = os.path.join(ROOT_DIR, "tools")
 PARITY_BIN = os.path.join(ROOT_DIR, "build", "tests", "gpt2_parity_runner")
-
 sys.path.insert(0, TOOLS_DIR)
 
 from bpe_tokenizer import GPT2BPETokenizer, _bytes_to_unicode
 from import_local_model import import_local_model
+from llmc_format import f32_array_to_le_bytes
 
 
-def _f32_bytes(vals) -> bytes:
-    a = array.array("f", vals)
-    if sys.byteorder != "little":
-        a.byteswap()
-    return a.tobytes()
+def _f32(vals) -> bytes:
+    return f32_array_to_le_bytes(array.array("f", vals))
 
 
-def _write_safetensors(path: str, tensors: dict) -> None:
-    header = {}
-    body = bytearray()
+def _write_st(path: str, tensors: dict) -> None:
+    hdr, body = {}, bytearray()
     for name, (dtype, shape, raw) in tensors.items():
         start = len(body)
         body.extend(raw)
-        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [start, len(body)]}
-    hdr_bytes = json.dumps(header).encode("utf-8")
+        hdr[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [start, len(body)]}
+    hb = json.dumps(hdr).encode("utf-8")
     with open(path, "wb") as fp:
-        fp.write(struct.pack("<Q", len(hdr_bytes)))
-        fp.write(hdr_bytes)
-        fp.write(body)
+        fp.write(struct.pack("<Q", len(hb)) + hb + body)
 
 
-def _layernorm(vec, w, b, eps=1e-5):
-    m = sum(vec) / len(vec)
-    v = sum((x - m) ** 2 for x in vec) / len(vec)
-    s = 1.0 / math.sqrt(v + eps)
-    return [((x - m) * s) * wi + bi for x, wi, bi in zip(vec, w, b)]
+def _ln(v, w, b, eps=1e-5):
+    m = sum(v) / len(v)
+    s = 1.0 / math.sqrt(sum((x - m) ** 2 for x in v) / len(v) + eps)
+    return [((x - m) * s) * wi + bi for x, wi, bi in zip(v, w, b)]
 
 
-def _conv1d(vec, weight_io, bias, in_d, out_d):
-    """Exact OpenAI/HuggingFace Conv1D: weight shape is (in_d, out_d)."""
-    out = list(bias)
-    for j in range(out_d):
-        acc = out[j]
-        for i in range(in_d):
-            acc += vec[i] * weight_io[i * out_d + j]
-        out[j] = acc
-    return out
+def _conv1d(vec, w_io, bias, in_d, out_d):
+    return [bias[j] + sum(vec[i] * w_io[i * out_d + j] for i in range(in_d)) for j in range(out_d)]
 
 
 def _gelu(x):
     return 0.5 * x * (1.0 + math.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * (x ** 3))))
 
 
-def _ref_gpt2_forward(tokens, targets, params, V, L, NH, C):
-    """Independent FP64 reference GPT-2 forward matching OpenAI / HuggingFace."""
-    T = len(tokens)
-    hs = C // NH
-    scale = 1.0 / math.sqrt(hs)
-
-    # 1. Embeddings
-    x = [
-        [params["wte"][tokens[t] * C + c] + params["wpe"][t * C + c] for c in range(C)]
-        for t in range(T)
-    ]
-
-    # 2. Transformer blocks
+def _ref_gpt2_forward(tokens, targets, p, V, L, NH, C):
+    T, hs, scale = len(tokens), C // NH, 1.0 / math.sqrt(C // NH)
+    x = [[p["wte"][tokens[t] * C + c] + p["wpe"][t * C + c] for c in range(C)] for t in range(T)]
     for l in range(L):
-        # Pre-attention LN + QKV Conv1D
-        qkv = [
-            _conv1d(
-                _layernorm(x[t], params[f"h.{l}.ln1w"], params[f"h.{l}.ln1b"]),
-                params[f"h.{l}.qkvw"], params[f"h.{l}.qkvb"], C, 3 * C,
-            )
-            for t in range(T)
-        ]
-
-        # Multi-head causal attention
-        att_out = [[0.0] * C for _ in range(T)]
+        qkv = [_conv1d(_ln(x[t], p[f"h.{l}.ln1w"], p[f"h.{l}.ln1b"]), p[f"h.{l}.qkvw"], p[f"h.{l}.qkvb"], C, 3 * C)
+               for t in range(T)]
+        att = [[0.0] * C for _ in range(T)]
         for t in range(T):
             for h in range(NH):
                 qh = qkv[t][h * hs : (h + 1) * hs]
-                scores = []
-                for t2 in range(t + 1):
-                    kh = qkv[t2][C + h * hs : C + (h + 1) * hs]
-                    scores.append(sum(a * b for a, b in zip(qh, kh)) * scale)
-                mx = max(scores)
-                exps = [math.exp(s - mx) for s in scores]
-                sm = sum(exps)
-                probs = [e / sm for e in exps]
+                sc = [sum(a * b for a, b in zip(qh, qkv[t2][C + h * hs : C + (h + 1) * hs])) * scale for t2 in range(t + 1)]
+                mx = max(sc)
+                ex = [math.exp(s - mx) for s in sc]
+                sm = sum(ex)
                 for i in range(hs):
-                    att_out[t][h * hs + i] = sum(
-                        probs[t2] * qkv[t2][2 * C + h * hs + i] for t2 in range(t + 1)
-                    )
-
-        # Attention projection + residual
-        x = [
-            [x[t][c] + proj[c] for c in range(C)]
-            for t, proj in enumerate(
-                _conv1d(att_out[t], params[f"h.{l}.attprojw"], params[f"h.{l}.attprojb"], C, C)
-                for t in range(T)
-            )
-        ]
-
-        # Pre-MLP LN + FC + GELU + FC proj + residual
+                    att[t][h * hs + i] = sum((ex[t2] / sm) * qkv[t2][2 * C + h * hs + i] for t2 in range(t + 1))
         for t in range(T):
-            ln2 = _layernorm(x[t], params[f"h.{l}.ln2w"], params[f"h.{l}.ln2b"])
-            fch = _conv1d(ln2, params[f"h.{l}.fcw"], params[f"h.{l}.fcb"], C, 4 * C)
-            fch_g = [_gelu(v) for v in fch]
-            fcproj = _conv1d(fch_g, params[f"h.{l}.fcprojw"], params[f"h.{l}.fcprojb"], 4 * C, C)
-            x[t] = [x[t][c] + fcproj[c] for c in range(C)]
+            proj = _conv1d(att[t], p[f"h.{l}.attprojw"], p[f"h.{l}.attprojb"], C, C)
+            x[t] = [x[t][c] + proj[c] for c in range(C)]
+            fch = _conv1d(_ln(x[t], p[f"h.{l}.ln2w"], p[f"h.{l}.ln2b"]), p[f"h.{l}.fcw"], p[f"h.{l}.fcb"], C, 4 * C)
+            fcp = _conv1d([_gelu(v) for v in fch], p[f"h.{l}.fcprojw"], p[f"h.{l}.fcprojb"], 4 * C, C)
+            x[t] = [x[t][c] + fcp[c] for c in range(C)]
 
-    # 3. Final LN + tied LM head (ln_f @ wte^T)
-    logits = []
-    losses = []
+    logits, losses = [], []
     for t in range(T):
-        lnf = _layernorm(x[t], params["lnfw"], params["lnfb"])
-        row = [
-            sum(lnf[c] * params["wte"][v * C + c] for c in range(C))
-            for v in range(V)
-        ]
+        lnf = _ln(x[t], p["lnfw"], p["lnfb"])
+        row = [sum(lnf[c] * p["wte"][v * C + c] for c in range(C)) for v in range(V)]
         logits.append(row)
         mx = max(row)
-        exps = [math.exp(val - mx) for val in row]
-        sm = sum(exps)
-        losses.append(-math.log(exps[targets[t]] / sm))
-
+        ex = [math.exp(v - mx) for v in row]
+        losses.append(-math.log(ex[targets[t]] / sum(ex)))
     return logits, sum(losses) / T
 
 
 def main() -> int:
     print("=== test_gpt2_parity: Independent FP64 OpenAI/HF GPT-2 Cross-Check ===")
     rng = random.Random(2026)
-
-    def rvec(n, std=0.1):
-        return [rng.gauss(0.0, std) for _ in range(n)]
-
+    rv = lambda n, s=0.1: [rng.gauss(0.0, s) for _ in range(n)]
     V, L, NH, C, maxT = 261, 2, 2, 16, 16
-    params = {
-        "wte":  rvec(V * C, 0.15),
-        "wpe":  rvec(maxT * C, 0.08),
-        "lnfw": [1.0 + rng.gauss(0.0, 0.05) for _ in range(C)],
-        "lnfb": rvec(C, 0.05),
-    }
-    st_tensors = {
-        "transformer.wte.weight":  ("F32", (V, C), _f32_bytes(params["wte"])),
-        "transformer.wpe.weight":  ("F32", (maxT, C), _f32_bytes(params["wpe"])),
-        "transformer.ln_f.weight": ("F32", (C,), _f32_bytes(params["lnfw"])),
-        "transformer.ln_f.bias":   ("F32", (C,), _f32_bytes(params["lnfb"])),
-    }
-    for i in range(L):
-        params[f"h.{i}.ln1w"]     = [1.0 + rng.gauss(0.0, 0.05) for _ in range(C)]
-        params[f"h.{i}.ln1b"]     = rvec(C, 0.05)
-        params[f"h.{i}.qkvw"]     = rvec(C * 3 * C, 0.1)   # Conv1D (C, 3*C)
-        params[f"h.{i}.qkvb"]     = rvec(3 * C, 0.05)
-        params[f"h.{i}.attprojw"] = rvec(C * C, 0.1)       # Conv1D (C, C)
-        params[f"h.{i}.attprojb"] = rvec(C, 0.05)
-        params[f"h.{i}.ln2w"]     = [1.0 + rng.gauss(0.0, 0.05) for _ in range(C)]
-        params[f"h.{i}.ln2b"]     = rvec(C, 0.05)
-        params[f"h.{i}.fcw"]      = rvec(C * 4 * C, 0.1)   # Conv1D (C, 4*C)
-        params[f"h.{i}.fcb"]      = rvec(4 * C, 0.05)
-        params[f"h.{i}.fcprojw"]  = rvec(4 * C * C, 0.1)   # Conv1D (4*C, C)
-        params[f"h.{i}.fcprojb"]  = rvec(C, 0.05)
 
-        st_tensors[f"transformer.h.{i}.ln_1.weight"]        = ("F32", (C,), _f32_bytes(params[f"h.{i}.ln1w"]))
-        st_tensors[f"transformer.h.{i}.ln_1.bias"]          = ("F32", (C,), _f32_bytes(params[f"h.{i}.ln1b"]))
-        st_tensors[f"transformer.h.{i}.attn.c_attn.weight"] = ("F32", (C, 3 * C), _f32_bytes(params[f"h.{i}.qkvw"]))
-        st_tensors[f"transformer.h.{i}.attn.c_attn.bias"]   = ("F32", (3 * C,), _f32_bytes(params[f"h.{i}.qkvb"]))
-        st_tensors[f"transformer.h.{i}.attn.c_proj.weight"] = ("F32", (C, C), _f32_bytes(params[f"h.{i}.attprojw"]))
-        st_tensors[f"transformer.h.{i}.attn.c_proj.bias"]   = ("F32", (C,), _f32_bytes(params[f"h.{i}.attprojb"]))
-        st_tensors[f"transformer.h.{i}.ln_2.weight"]        = ("F32", (C,), _f32_bytes(params[f"h.{i}.ln2w"]))
-        st_tensors[f"transformer.h.{i}.ln_2.bias"]          = ("F32", (C,), _f32_bytes(params[f"h.{i}.ln2b"]))
-        st_tensors[f"transformer.h.{i}.mlp.c_fc.weight"]    = ("F32", (C, 4 * C), _f32_bytes(params[f"h.{i}.fcw"]))
-        st_tensors[f"transformer.h.{i}.mlp.c_fc.bias"]      = ("F32", (4 * C,), _f32_bytes(params[f"h.{i}.fcb"]))
-        st_tensors[f"transformer.h.{i}.mlp.c_proj.weight"]  = ("F32", (4 * C, C), _f32_bytes(params[f"h.{i}.fcprojw"]))
-        st_tensors[f"transformer.h.{i}.mlp.c_proj.bias"]    = ("F32", (C,), _f32_bytes(params[f"h.{i}.fcprojb"]))
+    p = {"wte": rv(V * C, 0.15), "wpe": rv(maxT * C, 0.08),
+         "lnfw": [1.0 + rng.gauss(0.0, 0.05) for _ in range(C)], "lnfb": rv(C, 0.05)}
+    st = {
+        "transformer.wte.weight": ("F32", (V, C), _f32(p["wte"])),
+        "transformer.wpe.weight": ("F32", (maxT, C), _f32(p["wpe"])),
+        "transformer.ln_f.weight": ("F32", (C,), _f32(p["lnfw"])),
+        "transformer.ln_f.bias": ("F32", (C,), _f32(p["lnfb"])),
+    }
+    specs = (
+        ("ln1w", "ln_1.weight", (C,), True), ("ln1b", "ln_1.bias", (C,), False),
+        ("qkvw", "attn.c_attn.weight", (C, 3 * C), False), ("qkvb", "attn.c_attn.bias", (3 * C,), False),
+        ("attprojw", "attn.c_proj.weight", (C, C), False), ("attprojb", "attn.c_proj.bias", (C,), False),
+        ("ln2w", "ln_2.weight", (C,), True), ("ln2b", "ln_2.bias", (C,), False),
+        ("fcw", "mlp.c_fc.weight", (C, 4 * C), False), ("fcb", "mlp.c_fc.bias", (4 * C,), False),
+        ("fcprojw", "mlp.c_proj.weight", (4 * C, C), False), ("fcprojb", "mlp.c_proj.bias", (C,), False),
+    )
+    for i in range(L):
+        for k, hf_k, sh, is_lnw in specs:
+            n = math.prod(sh)
+            p[f"h.{i}.{k}"] = [1.0 + rng.gauss(0.0, 0.05) for _ in range(n)] if is_lnw else rv(n, 0.1 if len(sh) == 2 else 0.05)
+            st[f"transformer.h.{i}.{hf_k}"] = ("F32", sh, _f32(p[f"h.{i}.{k}"]))
 
     seq = [10, 258, 111, 259, 33, 65, 72]
-    ref_logits, ref_loss = _ref_gpt2_forward(seq[:-1], seq[1:], params, V, L, NH, C)
+    ref_logits, ref_loss = _ref_gpt2_forward(seq[:-1], seq[1:], p, V, L, NH, C)
 
     with tempfile.TemporaryDirectory() as tmp:
-        hf_dir = os.path.join(tmp, "hf")
-        out_dir = os.path.join(tmp, "llmc")
-        os.makedirs(hf_dir)
-        with open(os.path.join(hf_dir, "config.json"), "w", encoding="utf-8") as fp:
-            json.dump(
-                {"model_type": "gpt2", "vocab_size": V, "n_positions": maxT,
-                 "n_layer": L, "n_head": NH, "n_embd": C},
-                fp,
-            )
-
+        hf, out = os.path.join(tmp, "hf"), os.path.join(tmp, "llmc")
+        os.makedirs(hf)
+        with open(os.path.join(hf, "config.json"), "w", encoding="utf-8") as fp:
+            json.dump({"model_type": "gpt2", "vocab_size": V, "n_positions": maxT, "n_layer": L, "n_head": NH, "n_embd": C}, fp)
         b2u = _bytes_to_unicode()
         sp = b2u[ord(" ")]
-        vocab = {b2u[b]: b for b in range(256)}
-        vocab[b2u[ord("h")] + b2u[ord("e")]] = 256
-        vocab[b2u[ord("l")] + b2u[ord("l")]] = 257
-        vocab["hell"] = 258
-        vocab[sp + "world"] = 259
-        vocab["<|endoftext|>"] = 260
-        with open(os.path.join(hf_dir, "vocab.json"), "w", encoding="utf-8") as fp:
+        vocab = {**{b2u[b]: b for b in range(256)}, "he": 256, "ll": 257, "hell": 258, f"{sp}world": 259, "<|endoftext|>": 260}
+        with open(os.path.join(hf, "vocab.json"), "w", encoding="utf-8") as fp:
             json.dump(vocab, fp)
-        merges_path = os.path.join(hf_dir, "merges.txt")
+        merges_path = os.path.join(hf, "merges.txt")
         with open(merges_path, "w", encoding="utf-8") as fp:
-            fp.write("#version: 0.2\n")
-            fp.write("h e\nl l\nhe ll\n")
-            fp.write(f"{sp} w\n{sp}w o\n{sp}wo r\n{sp}wor l\n{sp}worl d\n")
-
-        _write_safetensors(os.path.join(hf_dir, "model.safetensors"), st_tensors)
-        import_local_model(hf_dir, out_dir)
+            fp.write(f"#version: 0.2\nh e\nl l\nhe ll\n{sp} w\n{sp}w o\n{sp}wo r\n{sp}wor l\n{sp}worl d\n")
+        _write_st(os.path.join(hf, "model.safetensors"), st)
+        import_local_model(hf, out)
 
         prompt = "hello world! it's 42"
-        py_tok = GPT2BPETokenizer.from_dir(hf_dir)
-        py_ids = py_tok.encode(prompt)
-
+        py_ids = GPT2BPETokenizer.from_dir(hf).encode(prompt)
         logits_bin = os.path.join(tmp, "c_logits.bin")
-        res = subprocess.run(
-            [PARITY_BIN, os.path.join(out_dir, "model.bin"),
-             os.path.join(out_dir, "tokenizer.bin"), merges_path,
-             prompt, logits_bin] + [str(t) for t in seq],
-            capture_output=True, text=True, check=True,
-        )
-
-        c_ids = None
-        c_loss = None
+        res = subprocess.run([PARITY_BIN, os.path.join(out, "model.bin"), os.path.join(out, "tokenizer.bin"),
+                              merges_path, prompt, logits_bin] + [str(t) for t in seq],
+                             capture_output=True, text=True, check=True)
+        c_ids = c_loss = None
         for line in res.stdout.splitlines():
             if line.startswith("BPE_TOKENS"):
                 c_ids = [int(x) for x in line.split()[1:]]
             elif line.startswith("LOSS"):
                 c_loss = float(line.split()[1])
 
-        assert c_ids == py_ids, f"C BPE vs Python BPE mismatch:\n  C  = {c_ids}\n  Py = {py_ids}"
-        print(f"  [PASS] Pure-C BPEEncoder matches Python GPT2BPETokenizer 100% ({len(c_ids)} tokens).")
-
-        assert c_loss is not None
-        loss_err = abs(c_loss - ref_loss)
-        assert loss_err < 1e-5, f"Loss parity mismatch: C={c_loss} vs Ref={ref_loss} (err={loss_err})"
-        print(f"  [PASS] Cross-entropy loss matches FP64 reference (err={loss_err:.2e}).")
-
-        T = len(seq) - 1
-        with open(logits_bin, "rb") as fp:
-            raw = fp.read()
+        assert c_ids == py_ids, f"BPE mismatch: C={c_ids} vs Py={py_ids}"
+        assert c_loss is not None and abs(c_loss - ref_loss) < 1e-5
         floats = array.array("f")
-        floats.frombytes(raw)
+        with open(logits_bin, "rb") as fp:
+            floats.frombytes(fp.read())
         if sys.byteorder != "little":
             floats.byteswap()
-        assert len(floats) == 2 * T * V
-
-        full_c = floats[: T * V]
-        kv_c = floats[T * V :]
-
-        max_full_err = 0.0
-        max_kv_err = 0.0
-        for t in range(T):
-            for v in range(V):
-                ref_v = ref_logits[t][v]
-                max_full_err = max(max_full_err, abs(full_c[t * V + v] - ref_v))
-                max_kv_err = max(max_kv_err, abs(kv_c[t * V + v] - ref_v))
-
-        assert max_full_err < 1e-5, f"Full forward logit parity failed: max_err={max_full_err}"
-        assert max_kv_err < 1e-5, f"KV-cache forward logit parity failed: max_err={max_kv_err}"
-        print(f"  [PASS] Full forward logits match FP64 OpenAI GPT-2 (max_err={max_full_err:.2e}).")
-        print(f"  [PASS] KV-cache step logits match FP64 OpenAI GPT-2 (max_err={max_kv_err:.2e}).")
-
-    print("=== test_gpt2_parity PASSED! ===\n")
+        T = len(seq) - 1
+        full_c, kv_c = floats[: T * V], floats[T * V :]
+        max_full = max(abs(full_c[t * V + v] - ref_logits[t][v]) for t in range(T) for v in range(V))
+        max_kv = max(abs(kv_c[t * V + v] - ref_logits[t][v]) for t in range(T) for v in range(V))
+        assert max_full < 1e-5 and max_kv < 1e-5, f"Logit parity failed: full={max_full}, kv={max_kv}"
+        print(f"  [PASS] BPE exact ({len(c_ids)} tok), loss_err={abs(c_loss - ref_loss):.2e}, "
+              f"full_err={max_full:.2e}, kv_err={max_kv:.2e}")
     return 0
 
 

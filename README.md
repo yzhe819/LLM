@@ -17,58 +17,40 @@ Inspired by [karpathy/llm.c](https://github.com/karpathy/llm.c), this project br
 
 ---
 
-## Try It in 2 Minutes
+## Quick Start
 
-### 1. Build
-
-```bash
-make                # macOS uses Apple Accelerate automatically; on Linux use `make USE_OPENBLAS=1`
-```
-
-### 2. Train on the Sample Text
+### Option A — Train a Mini Model on the Sample Text
 
 ```bash
-# Turn the included sample text into training data
+# Build, prepare the bundled sample text, and start training (Ctrl+C anytime to pause & save)
+make
 python3 tools/prepare_dataset.py --input data/sample.txt --out-dir data/sample_byte
-
-# Start training (press Ctrl+C anytime to pause and save; supports wildcards, --shuffle, --grad-accum, --log-file)
-./llm train --config configs/default.conf --init-scratch \
-    --train-data data/sample_byte/train.bin \
-    --tokenizer data/sample_byte/tokenizer.bin \
-    --shuffle --grad-accum 2 --log-file checkpoints/train.csv \
-    --steps 0 --checkpoint checkpoints/sample.ckpt
+./llm train --init-scratch --train-data data/sample_byte/train.bin --steps 0
 ```
 
-Want to continue later? Pick up right where you stopped:
+Pick up where you stopped, or let your trained model write text:
 
 ```bash
-./llm train --resume checkpoints/sample.ckpt \
-    --train-data data/sample_byte/train.bin \
-    --steps 200 --checkpoint checkpoints/sample.ckpt
+# Resume from the saved checkpoint
+./llm train --resume checkpoints/latest.ckpt --train-data data/sample_byte/train.bin --steps 200
+
+# Generate text
+./llm generate --model checkpoints/latest.ckpt --tokenizer data/sample_byte/tokenizer.bin --prompt "Once upon a time"
 ```
 
-### 3. Generate Text
+### Option B — Run Real Pretrained GPT-2
 
 ```bash
-./llm generate --model checkpoints/sample.ckpt \
-    --tokenizer data/sample_byte/tokenizer.bin \
-    --prompt "Once upon a time"
-```
-
-### Or Try a Real Pretrained GPT-2
-
-```bash
-# Download OpenAI GPT-2 automatically (uses built-in Python only)
+# Build, download OpenAI GPT-2 (built-in Python only), and generate text
+make
 python3 tools/import_online_model.py --hf-model gpt2 --out-dir models/gpt2
-
-# Generate text from it
 ./llm generate --model models/gpt2/model.bin \
     --tokenizer models/gpt2/tokenizer.bin \
     --merges models/gpt2/raw/merges.txt \
     --prompt "The meaning of life is"
 ```
 
-> Already have a local model folder or `.safetensors` file? Use `python3 tools/import_local_model.py --input <path> --out-dir models/my_model`.
+> **Tips:** On Linux, build with `make USE_OPENBLAS=1` for BLAS acceleration (macOS uses Apple Accelerate automatically). Already have a local model folder or `.safetensors` file? Run `python3 tools/import_local_model.py --input <path>`. All defaults live in [`configs/default.conf`](./configs/default.conf); see `./llm --help` for options like `--shuffle`, `--grad-accum`, `--log-file`, and wildcard shards.
 
 ---
 
