@@ -3,300 +3,428 @@
 
 from __future__ import annotations
 
-import array
 import json
 import math
 import os
 import random
-import struct
 import subprocess
 import sys
 import tempfile
+import unittest
+from typing import Sequence
 
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-TOOLS_DIR = os.path.join(ROOT_DIR, "tools")
-PARITY_BIN = os.path.join(ROOT_DIR, "build", "tests", "gpt2_parity_runner")
-sys.path.insert(0, TOOLS_DIR)
+TESTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
 
-from bpe_tokenizer import GPT2BPETokenizer, _bytes_to_unicode
+from py_test_helpers import (
+    PARITY_BIN_PATH,
+    floats_to_le_bytes,
+    write_safetensors_fixture,
+    write_tiny_gpt2_vocab,
+)
+
+from bpe_tokenizer import GPT2BPETokenizer
+from constants import (
+    CONFIG_JSON_FILENAME,
+    GPT2_BLOCK_TENSOR_SPECS,
+    MLP_EXPANSION,
+    MODEL_BIN_FILENAME,
+    QKV_FACTOR,
+    SAFETENSORS_SINGLE_FILE,
+    TOKENIZER_BIN_FILENAME,
+)
 from import_local_model import import_local_model
-from llmc_format import f32_array_to_le_bytes
+from llmc_format import decode_tensor_to_float32_array
+
+LAYERNORM_EPS = 1e-5
+GELU_CUBIC_COEFF = 0.044715
+GELU_HALF_SCALE = 0.5
+PARITY_SEED = 2026
+PARITY_ATOL = 1e-5
+
+PARITY_VOCAB_SIZE = 261
+PARITY_NUM_LAYERS = 2
+PARITY_NUM_HEADS = 2
+PARITY_CHANNELS = 16
+PARITY_MAX_SEQ_LEN = 16
+
+WTE_INIT_STD = 0.15
+WPE_INIT_STD = 0.08
+MATRIX_INIT_STD = 0.10
+VECTOR_INIT_STD = 0.05
+PARITY_PROMPT = "hello world! it's 42"
+PARITY_TOKEN_SEQUENCE = (10, 258, 111, 259, 33, 65, 72)
 
 
-def _f32_bytes(values) -> bytes:
-    return f32_array_to_le_bytes(array.array("f", values))
-
-
-def _write_safetensors(path: str, tensors: dict) -> None:
-    header = {}
-    body = bytearray()
-    for name, (dtype, shape, raw) in tensors.items():
-        start = len(body)
-        body.extend(raw)
-        header[name] = {
-            "dtype": dtype,
-            "shape": list(shape),
-            "data_offsets": [start, len(body)],
-        }
-    header_bytes = json.dumps(header).encode("utf-8")
-    with open(path, "wb") as fp:
-        fp.write(struct.pack("<Q", len(header_bytes)))
-        fp.write(header_bytes)
-        fp.write(body)
-
-
-def _layernorm(vec: list[float], weight: list[float], bias: list[float], eps: float = 1e-5) -> list[float]:
-    mean = sum(vec) / len(vec)
-    var = sum((x - mean) ** 2 for x in vec) / len(vec)
-    inv_std = 1.0 / math.sqrt(var + eps)
-    return [((x - mean) * inv_std) * w + b for x, w, b in zip(vec, weight, bias)]
-
-
-def _conv1d(vec: list[float], w_io: list[float], bias: list[float], in_dim: int, out_dim: int) -> list[float]:
+def reference_layernorm(
+    inputs: Sequence[float],
+    weight: Sequence[float],
+    bias: Sequence[float],
+    eps: float = LAYERNORM_EPS,
+) -> list[float]:
+    mean = sum(inputs) / len(inputs)
+    variance = sum((val - mean) ** 2 for val in inputs) / len(inputs)
+    inv_std = 1.0 / math.sqrt(variance + eps)
     return [
-        bias[j] + sum(vec[i] * w_io[i * out_dim + j] for i in range(in_dim))
-        for j in range(out_dim)
+        ((val - mean) * inv_std) * gamma + beta
+        for val, gamma, beta in zip(inputs, weight, bias)
     ]
 
 
-def _gelu(x: float) -> float:
-    cubic = x + 0.044715 * (x ** 3)
-    return 0.5 * x * (1.0 + math.tanh(math.sqrt(2.0 / math.pi) * cubic))
+def reference_conv1d(
+    inputs: Sequence[float],
+    weights_in_out: Sequence[float],
+    bias: Sequence[float],
+    in_dim: int,
+    out_dim: int,
+) -> list[float]:
+    outputs: list[float] = []
+    for out_idx in range(out_dim):
+        dot = sum(
+            inputs[in_idx] * weights_in_out[in_idx * out_dim + out_idx]
+            for in_idx in range(in_dim)
+        )
+        outputs.append(bias[out_idx] + dot)
+    return outputs
 
 
-def _ref_gpt2_forward(
-    tokens: list[int],
-    targets: list[int],
+def reference_gelu(value: float) -> float:
+    cubic = value + GELU_CUBIC_COEFF * (value**3)
+    return GELU_HALF_SCALE * value * (1.0 + math.tanh(math.sqrt(2.0 / math.pi) * cubic))
+
+
+def reference_causal_attention(
+    qkv_sequence: Sequence[Sequence[float]],
+    num_heads: int,
+    channels: int,
+) -> list[list[float]]:
+    seq_len = len(qkv_sequence)
+    head_dim = channels // num_heads
+    scale = 1.0 / math.sqrt(head_dim)
+    key_base = channels
+    val_base = 2 * channels
+
+    attn_output = [[0.0] * channels for _ in range(seq_len)]
+    for query_pos in range(seq_len):
+        for head_idx in range(num_heads):
+            head_start = head_idx * head_dim
+            head_end = head_start + head_dim
+            query_vec = qkv_sequence[query_pos][head_start:head_end]
+
+            scores = [
+                sum(
+                    q_val * k_val
+                    for q_val, k_val in zip(
+                        query_vec,
+                        qkv_sequence[key_pos][key_base + head_start : key_base + head_end],
+                    )
+                )
+                * scale
+                for key_pos in range(query_pos + 1)
+            ]
+            max_score = max(scores)
+            unnorm_weights = [math.exp(score - max_score) for score in scores]
+            weight_sum = sum(unnorm_weights)
+
+            for dim_idx in range(head_dim):
+                attn_output[query_pos][head_start + dim_idx] = sum(
+                    (unnorm_weights[key_pos] / weight_sum)
+                    * qkv_sequence[key_pos][val_base + head_start + dim_idx]
+                    for key_pos in range(query_pos + 1)
+                )
+    return attn_output
+
+
+def reference_mlp_block(
+    normed_inputs: Sequence[float],
+    params: dict[str, list[float]],
+    layer_idx: int,
+    channels: int,
+) -> list[float]:
+    mlp_width = MLP_EXPANSION * channels
+    fc_hidden = reference_conv1d(
+        normed_inputs,
+        params[f"h.{layer_idx}.mlp.c_fc.weight"],
+        params[f"h.{layer_idx}.mlp.c_fc.bias"],
+        channels,
+        mlp_width,
+    )
+    activated = [reference_gelu(val) for val in fc_hidden]
+    return reference_conv1d(
+        activated,
+        params[f"h.{layer_idx}.mlp.c_proj.weight"],
+        params[f"h.{layer_idx}.mlp.c_proj.bias"],
+        mlp_width,
+        channels,
+    )
+
+
+def reference_final_logits_and_loss(
+    hidden_sequence: Sequence[Sequence[float]],
+    targets: Sequence[int],
+    params: dict[str, list[float]],
+    vocab_size: int,
+    channels: int,
+) -> tuple[list[list[float]], float]:
+    logits: list[list[float]] = []
+    step_losses: list[float] = []
+    token_embeddings = params["wte.weight"]
+
+    for step_idx, hidden_vec in enumerate(hidden_sequence):
+        normed = reference_layernorm(hidden_vec, params["ln_f.weight"], params["ln_f.bias"])
+        logit_row = [
+            sum(
+                normed[chan_idx] * token_embeddings[vocab_idx * channels + chan_idx]
+                for chan_idx in range(channels)
+            )
+            for vocab_idx in range(vocab_size)
+        ]
+        logits.append(logit_row)
+
+        max_logit = max(logit_row)
+        exp_logits = [math.exp(val - max_logit) for val in logit_row]
+        target_id = targets[step_idx]
+        step_losses.append(-math.log(exp_logits[target_id] / sum(exp_logits)))
+
+    return logits, sum(step_losses) / len(hidden_sequence)
+
+
+def reference_gpt2_forward_fp64(
+    input_tokens: Sequence[int],
+    target_tokens: Sequence[int],
     params: dict[str, list[float]],
     vocab_size: int,
     num_layers: int,
     num_heads: int,
     channels: int,
 ) -> tuple[list[list[float]], float]:
-    seq_len = len(tokens)
-    head_dim = channels // num_heads
-    scale = 1.0 / math.sqrt(head_dim)
+    seq_len = len(input_tokens)
+    qkv_width = QKV_FACTOR * channels
+    wte = params["wte.weight"]
+    wpe = params["wpe.weight"]
 
     hidden = [
-        [params["wte"][tokens[t] * channels + c] + params["wpe"][t * channels + c] for c in range(channels)]
-        for t in range(seq_len)
+        [
+            wte[input_tokens[pos] * channels + chan_idx] + wpe[pos * channels + chan_idx]
+            for chan_idx in range(channels)
+        ]
+        for pos in range(seq_len)
     ]
 
-    for layer in range(num_layers):
-        qkv = [
-            _conv1d(
-                _layernorm(hidden[t], params[f"h.{layer}.ln1w"], params[f"h.{layer}.ln1b"]),
-                params[f"h.{layer}.qkvw"],
-                params[f"h.{layer}.qkvb"],
+    for layer_idx in range(num_layers):
+        qkv_sequence = [
+            reference_conv1d(
+                reference_layernorm(
+                    hidden[pos],
+                    params[f"h.{layer_idx}.ln_1.weight"],
+                    params[f"h.{layer_idx}.ln_1.bias"],
+                ),
+                params[f"h.{layer_idx}.attn.c_attn.weight"],
+                params[f"h.{layer_idx}.attn.c_attn.bias"],
                 channels,
-                3 * channels,
+                qkv_width,
             )
-            for t in range(seq_len)
+            for pos in range(seq_len)
         ]
+        attn_output = reference_causal_attention(qkv_sequence, num_heads, channels)
 
-        att_out = [[0.0] * channels for _ in range(seq_len)]
-        for t in range(seq_len):
-            for h in range(num_heads):
-                h_start = h * head_dim
-                h_end = h_start + head_dim
-                query = qkv[t][h_start:h_end]
-
-                scores = [
-                    sum(q * k for q, k in zip(query, qkv[t2][channels + h_start : channels + h_end])) * scale
-                    for t2 in range(t + 1)
-                ]
-                max_score = max(scores)
-                weights = [math.exp(s - max_score) for s in scores]
-                weight_sum = sum(weights)
-
-                for i in range(head_dim):
-                    att_out[t][h_start + i] = sum(
-                        (weights[t2] / weight_sum) * qkv[t2][2 * channels + h_start + i]
-                        for t2 in range(t + 1)
-                    )
-
-        for t in range(seq_len):
-            proj = _conv1d(
-                att_out[t], params[f"h.{layer}.attprojw"], params[f"h.{layer}.attprojb"], channels, channels
+        for pos in range(seq_len):
+            attn_proj = reference_conv1d(
+                attn_output[pos],
+                params[f"h.{layer_idx}.attn.c_proj.weight"],
+                params[f"h.{layer_idx}.attn.c_proj.bias"],
+                channels,
+                channels,
             )
-            hidden[t] = [hidden[t][c] + proj[c] for c in range(channels)]
+            hidden[pos] = [
+                hidden[pos][chan_idx] + attn_proj[chan_idx] for chan_idx in range(channels)
+            ]
 
-            ln2 = _layernorm(hidden[t], params[f"h.{layer}.ln2w"], params[f"h.{layer}.ln2b"])
-            fc_hidden = _conv1d(ln2, params[f"h.{layer}.fcw"], params[f"h.{layer}.fcb"], channels, 4 * channels)
-            fc_gelu = [_gelu(v) for v in fc_hidden]
-            fc_proj = _conv1d(
-                fc_gelu, params[f"h.{layer}.fcprojw"], params[f"h.{layer}.fcprojb"], 4 * channels, channels
+            mlp_norm = reference_layernorm(
+                hidden[pos],
+                params[f"h.{layer_idx}.ln_2.weight"],
+                params[f"h.{layer_idx}.ln_2.bias"],
             )
-            hidden[t] = [hidden[t][c] + fc_proj[c] for c in range(channels)]
+            mlp_proj = reference_mlp_block(mlp_norm, params, layer_idx, channels)
+            hidden[pos] = [
+                hidden[pos][chan_idx] + mlp_proj[chan_idx] for chan_idx in range(channels)
+            ]
 
-    logits: list[list[float]] = []
-    losses: list[float] = []
-    for t in range(seq_len):
-        lnf = _layernorm(hidden[t], params["lnfw"], params["lnfb"])
-        row = [
-            sum(lnf[c] * params["wte"][v * channels + c] for c in range(channels))
-            for v in range(vocab_size)
-        ]
-        logits.append(row)
-
-        max_logit = max(row)
-        exps = [math.exp(v - max_logit) for v in row]
-        losses.append(-math.log(exps[targets[t]] / sum(exps)))
-
-    return logits, sum(losses) / seq_len
+    return reference_final_logits_and_loss(hidden, target_tokens, params, vocab_size, channels)
 
 
-def main() -> int:
-    print("=== test_gpt2_parity: Independent FP64 OpenAI/HF GPT-2 Cross-Check ===")
-    rng = random.Random(2026)
+def _build_synthetic_parity_weights() -> tuple[
+    dict[str, list[float]],
+    dict[str, tuple[str, tuple[int, ...], bytes]],
+]:
+    rng = random.Random(PARITY_SEED)
 
-    def rand_vec(count: int, std: float = 0.1) -> list[float]:
+    def random_gaussian_vec(count: int, std: float) -> list[float]:
         return [rng.gauss(0.0, std) for _ in range(count)]
 
-    vocab_size = 261
-    num_layers = 2
-    num_heads = 2
-    channels = 16
-    max_seq_len = 16
-
-    params = {
-        "wte": rand_vec(vocab_size * channels, 0.15),
-        "wpe": rand_vec(max_seq_len * channels, 0.08),
-        "lnfw": [1.0 + rng.gauss(0.0, 0.05) for _ in range(channels)],
-        "lnfb": rand_vec(channels, 0.05),
+    params: dict[str, list[float]] = {
+        "wte.weight": random_gaussian_vec(PARITY_VOCAB_SIZE * PARITY_CHANNELS, WTE_INIT_STD),
+        "wpe.weight": random_gaussian_vec(PARITY_MAX_SEQ_LEN * PARITY_CHANNELS, WPE_INIT_STD),
+        "ln_f.weight": [1.0 + rng.gauss(0.0, VECTOR_INIT_STD) for _ in range(PARITY_CHANNELS)],
+        "ln_f.bias": random_gaussian_vec(PARITY_CHANNELS, VECTOR_INIT_STD),
     }
-    st_tensors = {
-        "transformer.wte.weight": ("F32", (vocab_size, channels), _f32_bytes(params["wte"])),
-        "transformer.wpe.weight": ("F32", (max_seq_len, channels), _f32_bytes(params["wpe"])),
-        "transformer.ln_f.weight": ("F32", (channels,), _f32_bytes(params["lnfw"])),
-        "transformer.ln_f.bias": ("F32", (channels,), _f32_bytes(params["lnfb"])),
+    safetensors_dict: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+        "transformer.wte.weight": (
+            "F32",
+            (PARITY_VOCAB_SIZE, PARITY_CHANNELS),
+            floats_to_le_bytes(params["wte.weight"]),
+        ),
+        "transformer.wpe.weight": (
+            "F32",
+            (PARITY_MAX_SEQ_LEN, PARITY_CHANNELS),
+            floats_to_le_bytes(params["wpe.weight"]),
+        ),
+        "transformer.ln_f.weight": (
+            "F32",
+            (PARITY_CHANNELS,),
+            floats_to_le_bytes(params["ln_f.weight"]),
+        ),
+        "transformer.ln_f.bias": (
+            "F32",
+            (PARITY_CHANNELS,),
+            floats_to_le_bytes(params["ln_f.bias"]),
+        ),
     }
 
-    layer_specs = (
-        ("ln1w", "ln_1.weight", (channels,), True),
-        ("ln1b", "ln_1.bias", (channels,), False),
-        ("qkvw", "attn.c_attn.weight", (channels, 3 * channels), False),
-        ("qkvb", "attn.c_attn.bias", (3 * channels,), False),
-        ("attprojw", "attn.c_proj.weight", (channels, channels), False),
-        ("attprojb", "attn.c_proj.bias", (channels,), False),
-        ("ln2w", "ln_2.weight", (channels,), True),
-        ("ln2b", "ln_2.bias", (channels,), False),
-        ("fcw", "mlp.c_fc.weight", (channels, 4 * channels), False),
-        ("fcb", "mlp.c_fc.bias", (4 * channels,), False),
-        ("fcprojw", "mlp.c_proj.weight", (4 * channels, channels), False),
-        ("fcprojb", "mlp.c_proj.bias", (channels,), False),
-    )
-    for layer in range(num_layers):
-        for short_name, hf_name, shape, is_ln_weight in layer_specs:
-            count = math.prod(shape)
-            if is_ln_weight:
-                values = [1.0 + rng.gauss(0.0, 0.05) for _ in range(count)]
+    for layer_idx in range(PARITY_NUM_LAYERS):
+        for spec in GPT2_BLOCK_TENSOR_SPECS:
+            shape = spec.conv1d_shape(PARITY_CHANNELS)
+            element_count = math.prod(shape)
+            if spec.is_norm_weight:
+                values = [1.0 + rng.gauss(0.0, VECTOR_INIT_STD) for _ in range(element_count)]
             else:
-                std = 0.1 if len(shape) == 2 else 0.05
-                values = rand_vec(count, std)
-            params[f"h.{layer}.{short_name}"] = values
-            st_tensors[f"transformer.h.{layer}.{hf_name}"] = ("F32", shape, _f32_bytes(values))
+                std = MATRIX_INIT_STD if spec.is_linear else VECTOR_INIT_STD
+                values = random_gaussian_vec(element_count, std)
 
-    seq = [10, 258, 111, 259, 33, 65, 72]
-    ref_logits, ref_loss = _ref_gpt2_forward(
-        seq[:-1], seq[1:], params, vocab_size, num_layers, num_heads, channels
-    )
-
-    with tempfile.TemporaryDirectory() as tmp:
-        hf_dir = os.path.join(tmp, "hf")
-        out_dir = os.path.join(tmp, "llmc")
-        os.makedirs(hf_dir)
-
-        cfg_json = {
-            "model_type": "gpt2",
-            "vocab_size": vocab_size,
-            "n_positions": max_seq_len,
-            "n_layer": num_layers,
-            "n_head": num_heads,
-            "n_embd": channels,
-        }
-        with open(os.path.join(hf_dir, "config.json"), "w", encoding="utf-8") as fp:
-            json.dump(cfg_json, fp)
-
-        b2u = _bytes_to_unicode()
-        sp = b2u[ord(" ")]
-        vocab = {b2u[b]: b for b in range(256)}
-        vocab.update(
-            {
-                "he": 256,
-                "ll": 257,
-                "hell": 258,
-                f"{sp}world": 259,
-                "<|endoftext|>": 260,
-            }
-        )
-        with open(os.path.join(hf_dir, "vocab.json"), "w", encoding="utf-8") as fp:
-            json.dump(vocab, fp)
-
-        merges_path = os.path.join(hf_dir, "merges.txt")
-        with open(merges_path, "w", encoding="utf-8") as fp:
-            fp.write(
-                f"#version: 0.2\n"
-                f"h e\nl l\nhe ll\n"
-                f"{sp} w\n{sp}w o\n{sp}wo r\n{sp}wor l\n{sp}worl d\n"
+            param_key = f"h.{layer_idx}.{spec.suffix}"
+            params[param_key] = values
+            safetensors_dict[f"transformer.{param_key}"] = (
+                "F32",
+                shape,
+                floats_to_le_bytes(values),
             )
 
-        _write_safetensors(os.path.join(hf_dir, "model.safetensors"), st_tensors)
-        import_local_model(hf_dir, out_dir)
+    return params, safetensors_dict
 
-        prompt = "hello world! it's 42"
-        py_ids = GPT2BPETokenizer.from_dir(hf_dir).encode(prompt)
 
-        logits_bin = os.path.join(tmp, "c_logits.bin")
-        cmd = [
-            PARITY_BIN,
-            os.path.join(out_dir, "model.bin"),
-            os.path.join(out_dir, "tokenizer.bin"),
-            merges_path,
-            prompt,
-            logits_bin,
-        ] + [str(t) for t in seq]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+class TestGPT2NumericalParity(unittest.TestCase):
+    python_bpe_ids: list[int]
+    c_bpe_ids: list[int] | None
+    ref_loss: float
+    c_loss: float | None
+    ref_logits: list[list[float]]
+    c_full_logits: list[float]
+    c_kv_logits: list[float]
 
-        c_ids = None
-        c_loss = None
-        for line in res.stdout.splitlines():
-            if line.startswith("BPE_TOKENS"):
-                c_ids = [int(x) for x in line.split()[1:]]
-            elif line.startswith("LOSS"):
-                c_loss = float(line.split()[1])
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not os.path.isfile(PARITY_BIN_PATH):
+            raise unittest.SkipTest(f"Compiled parity runner not found at '{PARITY_BIN_PATH}'")
 
-        assert c_ids == py_ids, f"BPE mismatch: C={c_ids} vs Py={py_ids}"
-        assert c_loss is not None and abs(c_loss - ref_loss) < 1e-5
-
-        floats = array.array("f")
-        with open(logits_bin, "rb") as fp:
-            floats.frombytes(fp.read())
-        if sys.byteorder != "little":
-            floats.byteswap()
-
-        seq_len = len(seq) - 1
-        full_c = floats[: seq_len * vocab_size]
-        kv_c = floats[seq_len * vocab_size :]
-
-        max_full = max(
-            abs(full_c[t * vocab_size + v] - ref_logits[t][v])
-            for t in range(seq_len)
-            for v in range(vocab_size)
+        print("=== test_gpt2_parity: Independent FP64 OpenAI/HF GPT-2 Cross-Check ===")
+        params, safetensors_dict = _build_synthetic_parity_weights()
+        input_tokens = list(PARITY_TOKEN_SEQUENCE[:-1])
+        target_tokens = list(PARITY_TOKEN_SEQUENCE[1:])
+        cls.ref_logits, cls.ref_loss = reference_gpt2_forward_fp64(
+            input_tokens,
+            target_tokens,
+            params,
+            PARITY_VOCAB_SIZE,
+            PARITY_NUM_LAYERS,
+            PARITY_NUM_HEADS,
+            PARITY_CHANNELS,
         )
-        max_kv = max(
-            abs(kv_c[t * vocab_size + v] - ref_logits[t][v])
-            for t in range(seq_len)
-            for v in range(vocab_size)
-        )
-        assert max_full < 1e-5 and max_kv < 1e-5, f"Logit parity failed: full={max_full}, kv={max_kv}"
 
-        print(
-            f"  [PASS] BPE exact ({len(c_ids)} tok), loss_err={abs(c_loss - ref_loss):.2e}, "
-            f"full_err={max_full:.2e}, kv_err={max_kv:.2e}"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            hf_dir = os.path.join(temp_dir, "hf_fixture")
+            llmc_dir = os.path.join(temp_dir, "llmc_imported")
+            os.makedirs(hf_dir)
+
+            config_payload = {
+                "model_type": "gpt2",
+                "vocab_size": PARITY_VOCAB_SIZE,
+                "n_positions": PARITY_MAX_SEQ_LEN,
+                "n_layer": PARITY_NUM_LAYERS,
+                "n_head": PARITY_NUM_HEADS,
+                "n_embd": PARITY_CHANNELS,
+            }
+            config_path = os.path.join(hf_dir, CONFIG_JSON_FILENAME)
+            with open(config_path, "w", encoding="utf-8") as file_handle:
+                json.dump(config_payload, file_handle)
+
+            _, merges_path = write_tiny_gpt2_vocab(hf_dir, include_world_merges=True)
+            safetensors_path = os.path.join(hf_dir, SAFETENSORS_SINGLE_FILE)
+            write_safetensors_fixture(safetensors_path, safetensors_dict)
+            import_local_model(hf_dir, llmc_dir)
+
+            cls.python_bpe_ids = GPT2BPETokenizer.from_dir(hf_dir).encode(PARITY_PROMPT)
+            logits_bin_path = os.path.join(temp_dir, "c_logits.bin")
+            command = [
+                PARITY_BIN_PATH,
+                os.path.join(llmc_dir, MODEL_BIN_FILENAME),
+                os.path.join(llmc_dir, TOKENIZER_BIN_FILENAME),
+                merges_path,
+                PARITY_PROMPT,
+                logits_bin_path,
+            ] + [str(token_id) for token_id in PARITY_TOKEN_SEQUENCE]
+            runner_result = subprocess.run(command, capture_output=True, text=True, check=True)
+
+            cls.c_bpe_ids = None
+            cls.c_loss = None
+            for line in runner_result.stdout.splitlines():
+                if line.startswith("BPE_TOKENS"):
+                    cls.c_bpe_ids = [int(piece) for piece in line.split()[1:]]
+                elif line.startswith("LOSS"):
+                    cls.c_loss = float(line.split()[1])
+
+            with open(logits_bin_path, "rb") as file_handle:
+                raw_logits = file_handle.read()
+            decoded_logits = list(decode_tensor_to_float32_array(raw_logits, "F32"))
+
+            logit_slice_len = len(input_tokens) * PARITY_VOCAB_SIZE
+            cls.c_full_logits = decoded_logits[:logit_slice_len]
+            cls.c_kv_logits = decoded_logits[logit_slice_len:]
+
+    def test_pure_c_bpe_matches_python_bpe_exact(self) -> None:
+        self.assertIsNotNone(self.c_bpe_ids)
+        self.assertEqual(self.c_bpe_ids, self.python_bpe_ids)
+
+    def test_c_forward_cross_entropy_loss_matches_fp64_reference(self) -> None:
+        if self.c_loss is None:
+            self.fail("Expected LOSS line in gpt2_parity_runner output")
+        loss_error = abs(self.c_loss - self.ref_loss)
+        self.assertLess(loss_error, PARITY_ATOL)
+
+    def test_c_full_forward_logits_match_fp64_reference(self) -> None:
+        seq_len = len(self.ref_logits)
+        max_full_error = max(
+            abs(
+                self.c_full_logits[pos * PARITY_VOCAB_SIZE + vocab_idx]
+                - self.ref_logits[pos][vocab_idx]
+            )
+            for pos in range(seq_len)
+            for vocab_idx in range(PARITY_VOCAB_SIZE)
         )
-    return 0
+        self.assertLess(max_full_error, PARITY_ATOL)
+
+    def test_c_kv_cached_decode_logits_match_fp64_reference(self) -> None:
+        seq_len = len(self.ref_logits)
+        max_kv_error = max(
+            abs(
+                self.c_kv_logits[pos * PARITY_VOCAB_SIZE + vocab_idx]
+                - self.ref_logits[pos][vocab_idx]
+            )
+            for pos in range(seq_len)
+            for vocab_idx in range(PARITY_VOCAB_SIZE)
+        )
+        self.assertLess(max_kv_error, PARITY_ATOL)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    unittest.main(verbosity=2)
