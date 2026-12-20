@@ -6,15 +6,25 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         cc: [gcc, clang]
     steps:
       - uses: actions/checkout@v4
+      - name: Compile-check Python toolchain & tests
+        run: python3 -m compileall -q tools tests
       - name: Install OpenBLAS
         run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
       - name: Build & test (multi-threaded)
@@ -22,23 +32,28 @@ jobs:
       - name: Build & test (OpenBLAS + pthreads)
         run: |
           make clean
-          make CC=${{ matrix.cc }} USE_OPENBLAS=1 test-c test-parity
+          make CC=${{ matrix.cc }} USE_OPENBLAS=1 test
       - name: Build & test (pure single-threaded C11)
         run: |
           make clean
-          make CC=${{ matrix.cc }} USE_ACCELERATE=0 USE_OPENBLAS=0 USE_THREADS=0 test-c test-parity
+          make CC=${{ matrix.cc }} USE_ACCELERATE=0 USE_OPENBLAS=0 USE_THREADS=0 test
       - name: Run AddressSanitizer + UndefinedBehaviorSanitizer
         run: make CC=${{ matrix.cc }} sanitize
 
   macos:
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Compile-check Python toolchain & tests
+        run: python3 -m compileall -q tools tests
       - name: Build & test (Accelerate BLAS + pthreads)
         run: make test
       - name: Build & test (pure single-threaded C11)
         run: |
           make clean
-          make USE_ACCELERATE=0 USE_THREADS=0 test-c test-parity
+          make USE_ACCELERATE=0 USE_THREADS=0 test
       - name: Run UBSan + GuardEdges sanitizers
         run: make sanitize
+      - name: Verify code coverage report
+        run: make coverage
