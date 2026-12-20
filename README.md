@@ -1,3 +1,5 @@
+<img src="./assets/cover.png" alt="llm cover" align="right" width="360" />
+
 # llm — A Clean, Readable GPT-2 in C
 
 [English](./README.md) · [中文](./README_zh.md)
@@ -21,6 +23,8 @@ it works, or extend it without getting lost.
   `.safetensors` / `.bin` weights without installing PyTorch
 - **Read the code like a map** — every layer, cache, optimizer, and tool lives in its own
   short, self-contained file
+
+<br clear="right" />
 
 ---
 
@@ -118,8 +122,10 @@ make pure       # Build portable single-threaded C11 without BLAS or pthreads
 
 ---
 
-## References
+## References & Acknowledgments
 
 - Inspired by [karpathy/llm.c](https://github.com/karpathy/llm.c)
 - Model architecture: [OpenAI GPT-2](https://github.com/openai/gpt-2)
+- Cover stickers from [@fenxer](https://github.com/fenxer)'s
+  [LLM Things](https://df.fenx.work/llm-things/) — special thanks for the awesome artwork!
 - License: [MIT](./LICENSE)

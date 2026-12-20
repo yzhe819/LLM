@@ -1,3 +1,5 @@
+<img src="./assets/cover.png" alt="llm cover" align="right" width="360" />
+
 # llm — 清晰易读的 C 语言 GPT-2 项目
 
 [English](./README.md) · [中文](./README_zh.md)
@@ -16,6 +18,8 @@
 - **直接运行预训练 GPT-2** — 无需安装 PyTorch，就能从 HuggingFace 拉取 GPT-2 或导入本地
   `.safetensors` / `.bin` 权重生成文本
 - **像读地图一样读代码** — 每个计算层、缓存、优化器与工具都放在独立且精炼的文件中
+
+<br clear="right" />
 
 ---
 
@@ -110,8 +114,10 @@ make pure       # 编译零外部依赖的纯单线程 C11 版本
 
 ---
 
-## 参考与协议
+## 参考与致谢
 
 - 灵感来源：[karpathy/llm.c](https://github.com/karpathy/llm.c)
 - 模型架构：[OpenAI GPT-2](https://github.com/openai/gpt-2)
+- 封面贴纸来自 [@fenxer](https://github.com/fenxer) 创作的
+  [LLM Things](https://df.fenx.work/llm-things/)，特别感谢精彩的贴纸设计！
 - 开源协议：[MIT](./LICENSE)
