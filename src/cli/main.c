@@ -30,7 +30,7 @@ static float evaluate_validation(GPT2 *model, DataLoader *val_loader, int val_ba
         dataloader_next_batch(val_loader);
         if (gpt2_forward(model, val_loader->inputs, val_loader->targets,
                          val_loader->batch_size, val_loader->seq_len) != 0) {
-            return -1.0f;
+            return LLM_LOSS_NONE;
         }
         sum += model->mean_loss;
     }
@@ -40,7 +40,7 @@ static float evaluate_validation(GPT2 *model, DataLoader *val_loader, int val_ba
 static int load_model_for_training(const CLIOptions *opts, GPT2 *model, TrainingState *state) {
     memset(state, 0, sizeof(TrainingState));
     state->rng_state = opts->train_cfg.seed;
-    state->last_loss = -1.0f;
+    state->last_loss = LLM_LOSS_NONE;
 
     if (opts->paths.resume_path[0] != '\0') {
         printf("[INIT] Resuming training from: %s\n", opts->paths.resume_path);
@@ -236,7 +236,7 @@ static int run_train_mode(const CLIOptions *opts) {
 
         double t0 = llm_time_sec();
         int next_step = state.step + 1;
-        float step_val_loss = -1.0f;
+        float step_val_loss = LLM_LOSS_NONE;
 
         if (has_val && tc->val_every > 0 && (state.step == 0 || state.step % tc->val_every == 0)) {
             float vloss = evaluate_validation(&model, &val_loader, tc->val_batches);

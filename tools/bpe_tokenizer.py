@@ -38,10 +38,10 @@ def _bytes_to_unicode() -> Dict[int, str]:
     )
     cs = bs[:]
     n = 0
-    for b in range(256):
+    for b in range(BYTE_VOCAB_SIZE):
         if b not in bs:
             bs.append(b)
-            cs.append(256 + n)
+            cs.append(BYTE_VOCAB_SIZE + n)
             n += 1
     return dict(zip(bs, (chr(c) for c in cs)))
 

@@ -20,6 +20,15 @@ from typing import BinaryIO, Callable, Iterable, Optional, Sequence, Tuple
 from constants import (
     DEFAULT_MAX_SEQ_LEN,
     DEFAULT_VOCAB_ALIGN,
+    DTYPE_ITEMSIZE,
+    HDR_CHANNELS,
+    HDR_MAGIC,
+    HDR_MAX_SEQ_LEN,
+    HDR_NUM_HEADS,
+    HDR_NUM_LAYERS,
+    HDR_PADDED_VOCAB,
+    HDR_VERSION,
+    HDR_VOCAB_SIZE,
     HEADER_INTS,
     INT32_BYTES,
     LLMC_DATA_MAGIC,
@@ -30,6 +39,8 @@ from constants import (
     LLMC_TOKENIZER_MAGIC,
     LLMC_TOKENIZER_VERSION,
     MAX_TOKEN_BYTES,
+    MLP_EXPANSION,
+    QKV_FACTOR,
     UINT16_MAX,
 )
 
@@ -88,22 +99,19 @@ def _le_f32_bytes_to_array(raw: bytes | bytearray) -> array.array:
 
 def bytes_to_f32_array(raw: bytes, dtype: str) -> array.array:
     """Convert raw little-endian bytes (F32, BF16, or F16) into an array('f')."""
+    itemsize = DTYPE_ITEMSIZE.get(dtype)
+    if itemsize is None:
+        raise ValueError(f"Unsupported tensor dtype '{dtype}' (supported: F32, BF16, F16)")
+    if len(raw) % itemsize != 0:
+        raise ValueError(f"{dtype} buffer length {len(raw)} is not a multiple of {itemsize}")
     if dtype == "F32":
-        if len(raw) % 4 != 0:
-            raise ValueError(f"F32 buffer length {len(raw)} is not a multiple of 4")
         return _le_f32_bytes_to_array(raw)
     if dtype == "BF16":
-        if len(raw) % 2 != 0:
-            raise ValueError(f"BF16 buffer length {len(raw)} is not a multiple of 2")
         out = bytearray(len(raw) * 2)
         out[2::4] = raw[0::2]
         out[3::4] = raw[1::2]
         return _le_f32_bytes_to_array(out)
-    if dtype == "F16":
-        if len(raw) % 2 != 0:
-            raise ValueError(f"F16 buffer length {len(raw)} is not a multiple of 2")
-        return array.array("f", struct.unpack(f"<{len(raw) // 2}e", raw))
-    raise ValueError(f"Unsupported tensor dtype '{dtype}' (supported: F32, BF16, F16)")
+    return array.array("f", struct.unpack(f"<{len(raw) // itemsize}e", raw))
 
 
 def f32_array_to_le_bytes(arr: array.array) -> bytes:
@@ -173,9 +181,9 @@ def write_llmc_model(
 
     if transpose_conv1d is None:
         _, sample_shape = get_tensor("h.0.attn.c_attn.weight")
-        if sample_shape == (c, 3 * c):
+        if sample_shape == (c, QKV_FACTOR * c):
             transpose_conv1d = True
-        elif sample_shape == (3 * c, c):
+        elif sample_shape == (QKV_FACTOR * c, c):
             transpose_conv1d = False
         else:
             raise ValueError(f"Unexpected h.0.attn.c_attn.weight shape {sample_shape} for C={c}")
@@ -193,18 +201,18 @@ def write_llmc_model(
 
     # Exact ParameterTensors order for transformer blocks (indices 2..13)
     layer_specs = (
-        ("ln_1.weight",        (c,),        False),
-        ("ln_1.bias",          (c,),        False),
-        ("attn.c_attn.weight", (3 * c, c),  True),
-        ("attn.c_attn.bias",   (3 * c,),    False),
-        ("attn.c_proj.weight", (c, c),      True),
-        ("attn.c_proj.bias",   (c,),        False),
-        ("ln_2.weight",        (c,),        False),
-        ("ln_2.bias",          (c,),        False),
-        ("mlp.c_fc.weight",    (4 * c, c),  True),
-        ("mlp.c_fc.bias",      (4 * c,),    False),
-        ("mlp.c_proj.weight",  (c, 4 * c),  True),
-        ("mlp.c_proj.bias",    (c,),        False),
+        ("ln_1.weight",        (c,),                  False),
+        ("ln_1.bias",          (c,),                  False),
+        ("attn.c_attn.weight", (QKV_FACTOR * c, c),   True),
+        ("attn.c_attn.bias",   (QKV_FACTOR * c,),     False),
+        ("attn.c_proj.weight", (c, c),                True),
+        ("attn.c_proj.bias",   (c,),                  False),
+        ("ln_2.weight",        (c,),                  False),
+        ("ln_2.bias",          (c,),                  False),
+        ("mlp.c_fc.weight",    (MLP_EXPANSION * c, c), True),
+        ("mlp.c_fc.bias",      (MLP_EXPANSION * c,),  False),
+        ("mlp.c_proj.weight",  (c, MLP_EXPANSION * c), True),
+        ("mlp.c_proj.bias",    (c,),                  False),
     )
 
     def _writer(fp) -> None:
@@ -228,14 +236,14 @@ def read_llmc_model_header(path: str) -> GPT2Config:
     if len(raw) != HEADER_INTS * INT32_BYTES:
         raise ValueError(f"File '{path}' is too small to be an llm.c model.")
     h = struct.unpack(f"<{HEADER_INTS}i", raw)
-    if h[0] != LLMC_MODEL_MAGIC:
-        raise ValueError(f"Bad magic in '{path}': got {h[0]}, expected {LLMC_MODEL_MAGIC}")
-    if h[1] not in (LLMC_MODEL_VERSION_V1, LLMC_MODEL_VERSION):
-        raise ValueError(f"Unsupported llm.c model version {h[1]} in '{path}'")
+    if h[HDR_MAGIC] != LLMC_MODEL_MAGIC:
+        raise ValueError(f"Bad magic in '{path}': got {h[HDR_MAGIC]}, expected {LLMC_MODEL_MAGIC}")
+    if h[HDR_VERSION] not in (LLMC_MODEL_VERSION_V1, LLMC_MODEL_VERSION):
+        raise ValueError(f"Unsupported llm.c model version {h[HDR_VERSION]} in '{path}'")
     cfg = GPT2Config(
-        max_seq_len=h[2], vocab_size=h[3], num_layers=h[4],
-        num_heads=h[5], channels=h[6],
-        padded_vocab_size=h[7] if h[1] == LLMC_MODEL_VERSION else h[3],
+        max_seq_len=h[HDR_MAX_SEQ_LEN], vocab_size=h[HDR_VOCAB_SIZE],
+        num_layers=h[HDR_NUM_LAYERS], num_heads=h[HDR_NUM_HEADS], channels=h[HDR_CHANNELS],
+        padded_vocab_size=h[HDR_PADDED_VOCAB] if h[HDR_VERSION] == LLMC_MODEL_VERSION else h[HDR_VOCAB_SIZE],
     )
     if (
         cfg.max_seq_len <= 0 or cfg.vocab_size <= 0 or cfg.num_layers <= 0

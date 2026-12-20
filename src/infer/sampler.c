@@ -7,10 +7,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 /*
- * Fast Autoregressive Text Sampler (KV-Cached + Reusable Buffer + Fast Top-K)
+ * Fast Autoregressive Text Sampler (KV-Cached + Reusable Scratch + Fast Top-K/Top-P)
  */
 
 typedef struct {
@@ -32,6 +31,16 @@ static void normalize_probs(ProbIndex *items, int count) {
     for (int i = 0; i < count; i++) items[i].prob *= inv;
 }
 
+/* Trim sorted descending probabilities to the smallest nucleus with cumsum >= top_p. */
+static int apply_top_p_cutoff(const ProbIndex *items, int count, float top_p) {
+    float cum = 0.0f;
+    for (int i = 0; i < count; i++) {
+        cum += items[i].prob;
+        if (cum >= top_p) return i + 1;
+    }
+    return count;
+}
+
 static void print_token(const Tokenizer *tok, int token_id) {
     if (tok && tok->init_ok) {
         tokenizer_safe_print(tokenizer_decode(tok, (uint32_t)token_id));
@@ -46,25 +55,22 @@ static int select_top_k_logits(const float *logits, int vocab_size, int k, ProbI
     int count = 0;
     for (int i = 0; i < vocab_size; i++) {
         float val = logits[i];
-        if (count < k) {
-            int pos = count++;
+        if (count < k || val > out[k - 1].prob) {
+            int pos = (count < k) ? count++ : (k - 1);
             while (pos > 0 && val > out[pos - 1].prob) {
                 out[pos] = out[pos - 1];
                 pos--;
             }
-            out[pos].id = i;
-            out[pos].prob = val;
-        } else if (val > out[k - 1].prob) {
-            int pos = k - 1;
-            while (pos > 0 && val > out[pos - 1].prob) {
-                out[pos] = out[pos - 1];
-                pos--;
-            }
-            out[pos].id = i;
+            out[pos].id   = i;
             out[pos].prob = val;
         }
     }
     return count;
+}
+
+static int can_use_fast_topk(const SampleConfig *cfg, int vocab_size) {
+    return (cfg->top_k > 0 && cfg->top_k <= LLM_SAMPLER_FAST_TOPK_LIMIT &&
+            cfg->top_k < vocab_size);
 }
 
 static int sample_with_scratch(const float *logits, int vocab_size,
@@ -79,15 +85,28 @@ static int sample_with_scratch(const float *logits, int vocab_size,
     }
 
     float inv_temp = 1.0f / cfg->temperature;
-    int use_fast_topk = (cfg->top_k > 0 && cfg->top_k <= LLM_SAMPLER_FAST_TOPK_LIMIT &&
-                         cfg->top_k < vocab_size && (cfg->top_p <= 0.0f || cfg->top_p >= 1.0f));
-    int count = vocab_size;
+    int use_top_p  = (cfg->top_p > 0.0f && cfg->top_p < 1.0f);
+    int count      = vocab_size;
 
-    if (use_fast_topk) {
+    if (can_use_fast_topk(cfg, vocab_size)) {
         count = select_top_k_logits(logits, vocab_size, cfg->top_k, items);
         float maxval = items[0].prob * inv_temp;
-        for (int i = 0; i < count; i++) {
-            items[i].prob = expf(items[i].prob * inv_temp - maxval);
+
+        if (use_top_p) {
+            /* Exact full-vocab denominator so nucleus cutoff matches full-sort top-P */
+            float full_sum = 0.0f;
+            for (int i = 0; i < vocab_size; i++) {
+                full_sum += expf(logits[i] * inv_temp - maxval);
+            }
+            float inv_full = (full_sum > 0.0f) ? (1.0f / full_sum) : 1.0f;
+            for (int i = 0; i < count; i++) {
+                items[i].prob = expf(items[i].prob * inv_temp - maxval) * inv_full;
+            }
+            count = apply_top_p_cutoff(items, count, cfg->top_p);
+        } else {
+            for (int i = 0; i < count; i++) {
+                items[i].prob = expf(items[i].prob * inv_temp - maxval);
+            }
         }
         normalize_probs(items, count);
     } else {
@@ -102,21 +121,11 @@ static int sample_with_scratch(const float *logits, int vocab_size,
         }
         normalize_probs(items, vocab_size);
 
-        int need_sort = (cfg->top_k > 0 && cfg->top_k < vocab_size)
-                     || (cfg->top_p > 0.0f && cfg->top_p < 1.0f);
+        int need_sort = (cfg->top_k > 0 && cfg->top_k < vocab_size) || use_top_p;
         if (need_sort) {
             qsort(items, (size_t)vocab_size, sizeof(ProbIndex), compare_prob_desc);
             if (cfg->top_k > 0 && cfg->top_k < count) count = cfg->top_k;
-            if (cfg->top_p > 0.0f && cfg->top_p < 1.0f) {
-                float cum = 0.0f;
-                for (int i = 0; i < count; i++) {
-                    cum += items[i].prob;
-                    if (cum >= cfg->top_p) {
-                        count = i + 1;
-                        break;
-                    }
-                }
-            }
+            if (use_top_p) count = apply_top_p_cutoff(items, count, cfg->top_p);
             normalize_probs(items, count);
         }
     }
@@ -139,7 +148,8 @@ int sampler_sample_token(const float *logits, int vocab_size,
     if (cfg->temperature <= 0.0f) {
         return sample_with_scratch(logits, vocab_size, cfg, rng_state, NULL);
     }
-    ProbIndex *items = (ProbIndex *)MALLOC_CHECK((size_t)vocab_size * sizeof(ProbIndex));
+    int scratch_len = can_use_fast_topk(cfg, vocab_size) ? cfg->top_k : vocab_size;
+    ProbIndex *items = (ProbIndex *)MALLOC_CHECK((size_t)scratch_len * sizeof(ProbIndex));
     int chosen = sample_with_scratch(logits, vocab_size, cfg, rng_state, items);
     free(items);
     return chosen;
@@ -154,8 +164,13 @@ void sampler_generate(GPT2 *model, const Tokenizer *tok,
     KVCache cache;
     if (kv_cache_init(&cache, model->config) != 0) return;
 
-    /* Single reusable sampling buffer across all generated tokens (zero per-step malloc) */
-    ProbIndex *scratch = (ProbIndex *)MALLOC_CHECK((size_t)V * sizeof(ProbIndex));
+    /* Single reusable sampling scratch buffer (sized to K when fast top-K applies) */
+    ProbIndex *scratch = NULL;
+    if (cfg->temperature > 0.0f) {
+        int scratch_len = can_use_fast_topk(cfg, V) ? cfg->top_k : V;
+        scratch = (ProbIndex *)MALLOC_CHECK((size_t)scratch_len * sizeof(ProbIndex));
+    }
+
     const float *logits = NULL;
     int pos = 0;
 

@@ -50,9 +50,9 @@ void layernorm_forward(float *out, float *mean, float *rstd,
                 y[i] = norm * weight[i] + bias[i];
             }
 
-            /* Cache statistics needed by layernorm_backward */
-            mean[bt] = m;
-            rstd[bt] = s;
+            /* Cache statistics needed by layernorm_backward (optional during inference) */
+            if (mean) mean[bt] = m;
+            if (rstd) rstd[bt] = s;
         }
     }
 }

@@ -1,5 +1,5 @@
 #include "kv_cache.h"
-#include "utils.h"
+#include "tensor.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +18,7 @@ int kv_cache_init(KVCache *cache, GPT2Config config) {
     size_t C    = (size_t)config.channels;
     size_t Vp   = (size_t)config.padded_vocab_size;
 
-    const size_t sizes[11] = {
+    const size_t sizes[LLM_KV_CACHE_NUM_SLICES] = {
         L * maxT * C,               /* k_cache    */
         L * maxT * C,               /* v_cache    */
         C,                          /* x          */
@@ -31,22 +31,14 @@ int kv_cache_init(KVCache *cache, GPT2Config config) {
         maxT,                       /* att_scores */
         Vp                          /* logits     */
     };
-
-    size_t total = 0;
-    for (int i = 0; i < 11; i++) total += sizes[i];
-    cache->total_floats = total;
-    cache->memory = (float *)CALLOC_CHECK(total, sizeof(float));
-
-    float **ptrs[11] = {
+    float **ptrs[LLM_KV_CACHE_NUM_SLICES] = {
         &cache->k_cache, &cache->v_cache,
         &cache->x, &cache->ln, &cache->qkv, &cache->atty, &cache->proj,
         &cache->fch, &cache->fch_gelu, &cache->att_scores, &cache->logits
     };
-    float *cursor = cache->memory;
-    for (int i = 0; i < 11; i++) {
-        *(ptrs[i]) = cursor;
-        cursor += sizes[i];
-    }
+
+    cache->memory = tensor_alloc_arena(ptrs, sizes,
+                                       LLM_KV_CACHE_NUM_SLICES, &cache->total_floats);
     return 0;
 }
 

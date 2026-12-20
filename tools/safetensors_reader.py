@@ -16,14 +16,13 @@ import struct
 from typing import BinaryIO, Dict, List, Tuple
 
 from constants import (
+    DTYPE_ITEMSIZE,
     GPT2_KEY_PREFIXES,
     SAFETENSORS_HEADER_LEN_BYTES,
     SAFETENSORS_INDEX_FILE,
     SAFETENSORS_SINGLE_FILE,
 )
 from llmc_format import bytes_to_f32_array
-
-_DTYPE_ITEMSIZE: Dict[str, int] = {"F32": 4, "F16": 2, "BF16": 2}
 
 
 class SafetensorsReader:
@@ -105,8 +104,8 @@ class SafetensorsReader:
             start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
             if start < 0 or end < start or data_base + end > file_size:
                 raise ValueError(f"Invalid data_offsets [{start}, {end}] for '{name}' in '{path}'")
-            if dtype in _DTYPE_ITEMSIZE:
-                expected_bytes = math.prod(shape) * _DTYPE_ITEMSIZE[dtype]
+            if dtype in DTYPE_ITEMSIZE:
+                expected_bytes = math.prod(shape) * DTYPE_ITEMSIZE[dtype]
                 if (end - start) != expected_bytes:
                     raise ValueError(
                         f"Byte size mismatch for '{name}': offsets span {end - start}, "

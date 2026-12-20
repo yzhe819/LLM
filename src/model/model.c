@@ -96,7 +96,7 @@ void gpt2_alloc_empty(GPT2 *model, GPT2Config config) {
     model->config = config;
     model->num_parameters = tensor_fill_param_sizes(model->param_sizes, config);
     model->params_memory = tensor_alloc_params(&model->params, model->param_sizes);
-    model->mean_loss = -1.0f;
+    model->mean_loss = LLM_LOSS_NONE;
 }
 
 void gpt2_init_random(GPT2 *model, GPT2Config config, uint64_t *rng_state) {
@@ -218,7 +218,7 @@ int gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int 
         for (size_t i = 0; i < bt; i++) sum += model->acts.losses[i];
         model->mean_loss = sum / (float)bt;
     } else {
-        model->mean_loss = -1.0f;
+        model->mean_loss = LLM_LOSS_NONE;
     }
     return 0;
 }
@@ -241,7 +241,6 @@ const float *gpt2_forward_step(const GPT2 *model, KVCache *cache, int token, int
 
     int hs = C / NH;
     float scale = 1.0f / sqrtf((float)hs);
-    float dummy_mean = 0.0f, dummy_rstd = 0.0f;
 
     /* 1. Single-token embedding: x = wte[token] + wpe[pos] */
     const float *wte_tok = model->params.wte + (size_t)token * (size_t)C;
@@ -256,7 +255,7 @@ const float *gpt2_forward_step(const GPT2 *model, KVCache *cache, int token, int
         float *k_layer = cache->k_cache + (size_t)l * (size_t)maxT * (size_t)C;
         float *v_layer = cache->v_cache + (size_t)l * (size_t)maxT * (size_t)C;
 
-        layernorm_forward(cache->ln, &dummy_mean, &dummy_rstd, cache->x, w.ln1w, w.ln1b, 1, 1, C);
+        layernorm_forward(cache->ln, NULL, NULL, cache->x, w.ln1w, w.ln1b, 1, 1, C);
         matmul_forward(cache->qkv, cache->ln, w.qkvw, w.qkvb, 1, 1, C, LLM_QKV_FACTOR * C);
 
         /* Write new K, V into cache at position `pos` */
@@ -297,7 +296,7 @@ const float *gpt2_forward_step(const GPT2 *model, KVCache *cache, int token, int
         matmul_forward(cache->proj, cache->atty, w.attprojw, w.attprojb, 1, 1, C, C);
         residual_forward(cache->x, cache->x, cache->proj, (size_t)C);
 
-        layernorm_forward(cache->ln, &dummy_mean, &dummy_rstd, cache->x, w.ln2w, w.ln2b, 1, 1, C);
+        layernorm_forward(cache->ln, NULL, NULL, cache->x, w.ln2w, w.ln2b, 1, 1, C);
         matmul_forward(cache->fch, cache->ln, w.fcw, w.fcb, 1, 1, C, LLM_MLP_EXPANSION * C);
         gelu_forward(cache->fch_gelu, cache->fch, (size_t)(LLM_MLP_EXPANSION * C));
         matmul_forward(cache->proj, cache->fch_gelu, w.fcprojw, w.fcprojb, 1, 1, LLM_MLP_EXPANSION * C, C);
@@ -305,7 +304,7 @@ const float *gpt2_forward_step(const GPT2 *model, KVCache *cache, int token, int
     }
 
     /* 3. Final LayerNorm + tied LM head */
-    layernorm_forward(cache->ln, &dummy_mean, &dummy_rstd, cache->x,
+    layernorm_forward(cache->ln, NULL, NULL, cache->x,
                       model->params.lnfw, model->params.lnfb, 1, 1, C);
     matmul_forward(cache->logits, cache->ln, model->params.wte, NULL, 1, 1, C, Vp);
 

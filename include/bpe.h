@@ -29,8 +29,8 @@ typedef struct {
 typedef struct {
     const Tokenizer *tok;
     BPEHashTable     vocab_map;                    /* raw bytes -> token_id    */
-    BPEHashTable     merge_ranks;                  /* "a\x01b" -> rank         */
-    char           **merge_key_bufs;               /* Owned merge key strings  */
+    BPEHashTable     merge_ranks;                  /* pair key -> merge rank   */
+    char            *merge_key_arena;              /* Single contiguous buffer */
     size_t           num_merges;
     int              byte_to_id[LLM_BPE_BYTE_VOCAB]; /* 1-byte fallback table  */
     int              max_token_len;

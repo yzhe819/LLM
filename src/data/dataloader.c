@@ -138,7 +138,9 @@ int dataloader_init(DataLoader *loader, const char *pattern, int B, int T) {
     }
 
     glob_t g;
-    if (glob(pattern, 0, NULL, &g) != 0 || g.gl_pathc == 0) {
+    memset(&g, 0, sizeof(g));
+    int glob_rc = glob(pattern, 0, NULL, &g);
+    if (glob_rc != 0 || g.gl_pathc == 0) {
         fprintf(stderr, "[ERROR] Could not open dataset file '%s'.\n", pattern);
         globfree(&g);
         return -1;

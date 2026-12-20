@@ -67,7 +67,7 @@ int llm_parse_int(const char *s, int *out) {
     if (!s || s[0] == '\0' || !out) return -1;
     errno = 0;
     char *end = NULL;
-    long val = strtol(s, &end, 10);
+    long val = strtol(s, &end, LLM_PARSE_BASE_DEC);
     if (errno == ERANGE || end == s || *end != '\0' || val < INT_MIN || val > INT_MAX) {
         return -1;
     }
@@ -91,7 +91,7 @@ int llm_parse_u64(const char *s, uint64_t *out) {
     if (!s || s[0] == '\0' || s[0] == '-' || !out) return -1;
     errno = 0;
     char *end = NULL;
-    unsigned long long val = strtoull(s, &end, 10);
+    unsigned long long val = strtoull(s, &end, LLM_PARSE_BASE_DEC);
     if (errno == ERANGE || end == s || *end != '\0') {
         return -1;
     }
@@ -152,7 +152,7 @@ uint32_t llm_rand_u32(uint64_t *state) {
     x ^= x << LLM_RNG_SHIFT_2;
     x ^= x >> LLM_RNG_SHIFT_3;
     *state = x;
-    return (uint32_t)((x * LLM_RNG_MULTIPLIER) >> 32);
+    return (uint32_t)((x * LLM_RNG_MULTIPLIER) >> LLM_RNG_OUT_SHIFT);
 }
 
 float llm_rand_f32(uint64_t *state) {

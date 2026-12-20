@@ -115,9 +115,38 @@ static void test_sampler_generate_prompt_sliding_window_and_no_tokenizer(void) {
     gpt2_free(&model);
 }
 
+static void test_sampler_fast_topk_with_topp_matches_full_sort(void) {
+    /* V=80 (> LLM_SAMPLER_FAST_TOPK_LIMIT=64) so top_k=4 exercises fast path
+     * with top_p=0.75, while top_k=70 exercises the full-vocab qsort path. */
+    float logits[80];
+    for (int i = 0; i < 80; i++) logits[i] = -5.0f;
+    logits[10] = 4.0f;
+    logits[20] = 3.5f;
+    logits[30] = 3.0f;
+    logits[40] = 2.0f;
+    logits[50] = -1.0f;
+
+    SampleConfig fast_cfg = {
+        .max_new_tokens = 1, .temperature = 1.0f, .top_k = 4, .top_p = 0.75f, .seed = 777ULL
+    };
+    SampleConfig full_cfg = {
+        .max_new_tokens = 1, .temperature = 1.0f, .top_k = 70, .top_p = 0.75f, .seed = 777ULL
+    };
+
+    /* Because top-4 already holds >99% mass, both paths must pick identical tokens */
+    uint64_t r_fast = 777ULL, r_full = 777ULL;
+    for (int i = 0; i < 40; i++) {
+        int a = sampler_sample_token(logits, 80, &fast_cfg, &r_fast);
+        int b = sampler_sample_token(logits, 80, &full_cfg, &r_full);
+        TEST_ASSERT_EQUAL_INT(b, a);
+        TEST_ASSERT_TRUE(a == 10 || a == 20 || a == 30);
+    }
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_sampler_greedy_topk_topp_and_determinism);
+    RUN_TEST(test_sampler_fast_topk_with_topp_matches_full_sort);
     RUN_TEST(test_sampler_generate_prompt_sliding_window_and_no_tokenizer);
     return UNITY_END();
 }

@@ -29,6 +29,11 @@ static void test_layernorm_forward_statistics_and_scale_shift(void) {
         float expected = ((inp[i] - 4.0f) * exp_rstd) * weight[i] + bias[i];
         TEST_ASSERT_FLOAT_WITHIN(1e-5f, expected, out[i]);
     }
+
+    /* Optional NULL mean/rstd (inference fast path) must produce identical output */
+    float out_no_stats[4];
+    layernorm_forward(out_no_stats, NULL, NULL, inp, weight, bias, 1, 1, 4);
+    TEST_ASSERT_EQUAL_FLOAT_ARRAY(out, out_no_stats, 4, 1e-6f);
 }
 
 static void test_layernorm_backward_matches_finite_differences(void) {

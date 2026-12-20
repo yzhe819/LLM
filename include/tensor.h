@@ -92,6 +92,10 @@ typedef struct {
     float *dlosses;       /* (B, T)           Grad seed for cross-entropy loss  */
 } GradActivationTensors;
 
+/* Allocate one contiguous zeroed float arena and wire each pointer in `dst_ptrs`. */
+float *tensor_alloc_arena(float **const *dst_ptrs, const size_t *sizes,
+                          int count, size_t *out_total);
+
 /* Compute sizes (in floats) of all parameter tensors and return total count. */
 size_t tensor_fill_param_sizes(size_t param_sizes[NUM_PARAMETER_TENSORS], GPT2Config config);
 

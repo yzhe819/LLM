@@ -110,12 +110,14 @@ static void test_bpe_hash_mode_without_merges_and_errors(void) {
     TEST_ASSERT_EQUAL_INT('o', ids[1]);
     TEST_ASSERT_EQUAL_INT('!', ids[2]);
 
+    bpe_free(&bpe);
+
     /* Error cases */
+    BPEEncoder bad_bpe;
     TEST_ASSERT_EQUAL_INT(-1, bpe_init(NULL, &tok, NULL));
-    TEST_ASSERT_EQUAL_INT(-1, bpe_init(&bpe, &tok, "build/no_merges.txt"));
+    TEST_ASSERT_EQUAL_INT(-1, bpe_init(&bad_bpe, &tok, "build/no_merges.txt"));
     TEST_ASSERT_EQUAL_INT(0,  bpe_encode(NULL, "hi", ids, 8));
 
-    bpe_free(&bpe);
     bpe_free(NULL);
     tokenizer_free(&tok);
 }

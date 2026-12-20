@@ -111,10 +111,36 @@ static void test_matmul_backward_matches_finite_differences(void) {
     TEST_ASSERT_EQUAL_FLOAT_ARRAY(dweight, dweight2, 12, 1e-6f);
 }
 
+static void test_matmul_forward_gemv_and_tiled_sizes(void) {
+    /* Exercise M=1 (cblas_sgemv fast path), M=8 (full tile), and M=11 (tile + remainder) */
+    const int sizes_m[3] = {1, 8, 11};
+    const int C = 5, OC = 4;
+    float weight[20], bias[4];
+    for (int i = 0; i < 20; i++) weight[i] = 0.1f * (float)((i % 7) - 3);
+    for (int o = 0; o < 4; o++)  bias[o]   = 0.25f * (float)(o - 1);
+
+    for (int s = 0; s < 3; s++) {
+        int M = sizes_m[s];
+        float inp[55], out[44], expected[44];
+        for (int i = 0; i < M * C; i++) inp[i] = 0.2f * (float)((i % 9) - 4);
+
+        matmul_forward(out, inp, weight, bias, 1, M, C, OC);
+        for (int m = 0; m < M; m++) {
+            for (int o = 0; o < OC; o++) {
+                float acc = bias[o];
+                for (int i = 0; i < C; i++) acc += inp[m * C + i] * weight[o * C + i];
+                expected[m * OC + o] = acc;
+            }
+        }
+        TEST_ASSERT_EQUAL_FLOAT_ARRAY(expected, out, (size_t)(M * OC), 1e-5f);
+    }
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_matmul_backend_name_matches_build_mode);
     RUN_TEST(test_matmul_forward_with_and_without_bias);
+    RUN_TEST(test_matmul_forward_gemv_and_tiled_sizes);
     RUN_TEST(test_matmul_backward_matches_finite_differences);
     return UNITY_END();
 }

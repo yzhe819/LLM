@@ -108,7 +108,10 @@ typedef enum {
 #define LLM_GELU_SCALING_FACTOR      0.7978845608028654f  /* sqrt(2 / pi) */
 #define LLM_GELU_CUBIC_COEFF         0.044715f
 #define LLM_LOSS_PROB_EPS            1e-30f
+#define LLM_LOSS_NONE                (-1.0f)
 #define LLM_GRAD_CLIP_EPS            1e-6f
+#define LLM_MATMUL_TILE              8
+#define LLM_PARSE_BASE_DEC           10
 
 /* GPT-2 weight initialization scales */
 #define LLM_INIT_STD_BASE            0.02f
@@ -121,6 +124,7 @@ typedef enum {
 #define LLM_RNG_SHIFT_1              12
 #define LLM_RNG_SHIFT_2              25
 #define LLM_RNG_SHIFT_3              27
+#define LLM_RNG_OUT_SHIFT            32
 #define LLM_RNG_F32_SHIFT            8
 #define LLM_RNG_F32_SCALE            16777216.0f          /* 2^24 */
 #define LLM_RNG_BOX_MULLER_EPS       1e-7f
@@ -130,11 +134,17 @@ typedef enum {
 #define LLM_RESUME_HINT_EXTRA_STEPS  100
 
 /* Inference, Sampling, BPE & Multi-Threading Constants */
+#define LLM_KV_CACHE_NUM_SLICES      11
 #define LLM_SAMPLER_FAST_TOPK_LIMIT  64
 #define LLM_ATTN_MAX_THREADS         8
 #define LLM_ATTN_THREAD_MIN_JOBS     2
 #define LLM_ATTN_THREAD_MIN_SEQ      32
 #define LLM_BPE_BYTE_VOCAB           256
+#define LLM_BPE_UNICODE_TABLE_SIZE   (2 * LLM_BPE_BYTE_VOCAB)
+#define LLM_BPE_HT_MIN_CAP           64
+#define LLM_BPE_HT_SLACK             16
+#define LLM_BPE_MAX_SYMBOL_BYTES     255
+#define LLM_BPE_PAIR_KEY_BUF_LEN     (1 + 2 * LLM_BPE_MAX_SYMBOL_BYTES)
 #define LLM_BPE_FNV_OFFSET           14695981039346656037ULL
 #define LLM_BPE_FNV_PRIME            1099511628211ULL
 #define LLM_BPE_MAX_WORD_LEN         512

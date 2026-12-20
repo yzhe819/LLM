@@ -19,15 +19,16 @@ static size_t sum_sizes(const size_t *sizes, int count) {
     return total;
 }
 
-/* Allocate one contiguous zeroed float arena and slice pointers into `dst`. */
-static float *alloc_arena(float **dst_fields, const size_t *sizes, int count, size_t *out_total) {
+/* Allocate one contiguous zeroed float arena and wire each pointer in `dst_ptrs`. */
+float *tensor_alloc_arena(float **const *dst_ptrs, const size_t *sizes,
+                          int count, size_t *out_total) {
     size_t total = sum_sizes(sizes, count);
     if (out_total) *out_total = total;
 
     float *memory = (float *)CALLOC_CHECK(total, sizeof(float));
     float *cursor = memory;
     for (int i = 0; i < count; i++) {
-        dst_fields[i] = cursor;
+        *(dst_ptrs[i]) = cursor;
         cursor += sizes[i];
     }
     return memory;
@@ -56,7 +57,13 @@ size_t tensor_fill_param_sizes(size_t param_sizes[NUM_PARAMETER_TENSORS], GPT2Co
 
 float *tensor_alloc_params(ParameterTensors *params,
                            const size_t param_sizes[NUM_PARAMETER_TENSORS]) {
-    return alloc_arena((float **)params, param_sizes, NUM_PARAMETER_TENSORS, NULL);
+    float **ptrs[NUM_PARAMETER_TENSORS] = {
+        &params->wte, &params->wpe, &params->ln1w, &params->ln1b,
+        &params->qkvw, &params->qkvb, &params->attprojw, &params->attprojb,
+        &params->ln2w, &params->ln2b, &params->fcw, &params->fcb,
+        &params->fcprojw, &params->fcprojb, &params->lnfw, &params->lnfb
+    };
+    return tensor_alloc_arena(ptrs, param_sizes, NUM_PARAMETER_TENSORS, NULL);
 }
 
 size_t tensor_fill_act_sizes(size_t act_sizes[NUM_ACTIVATION_TENSORS],
@@ -85,7 +92,15 @@ size_t tensor_fill_act_sizes(size_t act_sizes[NUM_ACTIVATION_TENSORS],
 
 float *tensor_alloc_acts(ActivationTensors *acts,
                          const size_t act_sizes[NUM_ACTIVATION_TENSORS]) {
-    return alloc_arena((float **)acts, act_sizes, NUM_ACTIVATION_TENSORS, NULL);
+    float **ptrs[NUM_ACTIVATION_TENSORS] = {
+        &acts->encoded, &acts->ln1, &acts->ln1_mean, &acts->ln1_rstd,
+        &acts->qkv, &acts->atty, &acts->preatt, &acts->att,
+        &acts->attproj, &acts->residual2, &acts->ln2, &acts->ln2_mean,
+        &acts->ln2_rstd, &acts->fch, &acts->fch_gelu, &acts->fcproj,
+        &acts->residual3, &acts->lnf, &acts->lnf_mean, &acts->lnf_rstd,
+        &acts->logits, &acts->probs, &acts->losses
+    };
+    return tensor_alloc_arena(ptrs, act_sizes, NUM_ACTIVATION_TENSORS, NULL);
 }
 
 float *tensor_alloc_grad_acts(GradActivationTensors *gacts,
@@ -103,5 +118,11 @@ float *tensor_alloc_grad_acts(GradActivationTensors *gacts,
         /* Cross-layer & head buffers */
         bt * C, bnh_tt, bnh_tt, bt * C, bt * Vp, bt
     };
-    return alloc_arena((float **)gacts, sizes, NUM_GRAD_ACT_TENSORS, out_total);
+    float **ptrs[NUM_GRAD_ACT_TENSORS] = {
+        &gacts->dresidual_in, &gacts->dresidual2, &gacts->dln1, &gacts->dqkv, &gacts->datty,
+        &gacts->dattproj, &gacts->dln2, &gacts->dfch, &gacts->dfch_gelu, &gacts->dfcproj,
+        &gacts->dresidual3, &gacts->dpreatt, &gacts->datt, &gacts->dlnf,
+        &gacts->dlogits, &gacts->dlosses
+    };
+    return tensor_alloc_arena(ptrs, sizes, NUM_GRAD_ACT_TENSORS, out_total);
 }

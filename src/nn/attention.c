@@ -143,8 +143,13 @@ static void dispatch_attention(const AttnThreadArgs *proto, int total_jobs) {
     AttnThreadArgs args[LLM_ATTN_MAX_THREADS];
     int chunk = (total_jobs + n_threads - 1) / n_threads;
 
+    /* Run chunk 0 on the calling thread; spawn workers only for remaining chunks */
+    AttnThreadArgs main_arg = *proto;
+    main_arg.start_job = 0;
+    main_arg.end_job   = (chunk < total_jobs) ? chunk : total_jobs;
+
     int spawned = 0;
-    for (int i = 0; i < n_threads; i++) {
+    for (int i = 1; i < n_threads; i++) {
         int start = i * chunk;
         if (start >= total_jobs) break;
         int end = start + chunk;
@@ -159,6 +164,7 @@ static void dispatch_attention(const AttnThreadArgs *proto, int total_jobs) {
             attention_worker(&args[spawned]); /* Graceful inline fallback */
         }
     }
+    attention_worker(&main_arg);
     for (int i = 0; i < spawned; i++) pthread_join(threads[i], NULL);
 }
 #endif

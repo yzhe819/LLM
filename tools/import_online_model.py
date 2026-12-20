@@ -23,6 +23,7 @@ from constants import (
     DOWNLOAD_CHUNK_BYTES,
     HF_ALIASES,
     HF_BASE_URL_TEMPLATE,
+    HTTP_OPTIONAL_MISSING_CODES,
     HTTP_TIMEOUT_SEC,
     HTTP_USER_AGENT,
     SAFETENSORS_INDEX_FILE,
@@ -79,7 +80,7 @@ def download_file(
     except urllib.error.HTTPError as err:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
-        if optional and err.code in (404, 403):
+        if optional and err.code in HTTP_OPTIONAL_MISSING_CODES:
             return False
         raise RuntimeError(f"HTTP {err.code} downloading {url}: {err.reason}") from err
     except Exception:
