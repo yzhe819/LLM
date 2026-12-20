@@ -49,6 +49,8 @@ def download_file(url: str, dest_path: str, token: Optional[str] = None, optiona
     tmp = dest_path + ".part"
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=HTTP_TIMEOUT_SEC) as resp:
+            if hasattr(resp, "geturl"):
+                _validate_http_url(resp.geturl())
             total = int(cl) if (cl := resp.headers.get("Content-Length")) and cl.isdigit() else 0
             got = 0
             print(f"[DOWN]  {url}")
@@ -104,7 +106,7 @@ def import_from_huggingface(
         if not download_file(f"{base_url}/{SAFETENSORS_INDEX_FILE}", index_path, token=token, optional=True):
             raise RuntimeError(f"Repository '{resolved}' does not publish safetensors weights.")
         for shard, dest in resolve_safetensors_shards(index_path):
-            download_file(f"{base_url}/{shard}", dest, token=token)
+            download_file(f"{base_url}/{urllib.parse.quote(shard, safe='/')}", dest, token=token)
         reader_path = index_path
 
     model_bin, tok_bin = os.path.join(out_dir, "model.bin"), os.path.join(out_dir, "tokenizer.bin")

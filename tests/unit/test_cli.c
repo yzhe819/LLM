@@ -89,6 +89,7 @@ static void test_cli_parse_generate_inspect_help_and_errors(void) {
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(4, e6, &opts));
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(4, e7, &opts));
     TEST_ASSERT_EQUAL_INT(-1, cli_parse(0, NULL, &opts));
+    cli_set_defaults(NULL);
 }
 
 int main(void) {

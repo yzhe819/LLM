@@ -12,6 +12,14 @@ _Static_assert(sizeof(ActivationTensors) == NUM_ACTIVATION_TENSORS * sizeof(floa
 _Static_assert(sizeof(GradActivationTensors) == NUM_GRAD_ACT_TENSORS * sizeof(float *),
                "GradActivationTensors field count mismatch");
 
+static size_t checked_mul(size_t a, size_t b) {
+    if (a != 0 && b > SIZE_MAX / a) {
+        fprintf(stderr, "[ERROR] Tensor size multiplication overflow.\n");
+        exit(EXIT_FAILURE);
+    }
+    return a * b;
+}
+
 static size_t sum_sizes(const size_t *sizes, int count) {
     size_t total = 0;
     for (int i = 0; i < count; i++) {
@@ -27,6 +35,7 @@ static size_t sum_sizes(const size_t *sizes, int count) {
 float *tensor_alloc_arena(float **const *dst_ptrs, const size_t *sizes,
                           int count, size_t *out_total) {
     size_t total = sum_sizes(sizes, count);
+    (void)checked_mul(total, sizeof(float));
     if (out_total) *out_total = total;
     float *memory = (float *)CALLOC_CHECK(total, sizeof(float));
     float *cursor = memory;
@@ -59,15 +68,16 @@ float *tensor_alloc_params(ParameterTensors *p, const size_t param_sizes[NUM_PAR
 }
 
 size_t tensor_fill_act_sizes(size_t act_sizes[NUM_ACTIVATION_TENSORS], GPT2Config c, int B, int T) {
-    size_t bt = (size_t)B * (size_t)T, C = (size_t)c.channels, L = (size_t)c.num_layers;
-    size_t bnh_tt = (size_t)B * (size_t)c.num_heads * (size_t)T * (size_t)T;
-    size_t Vp = (size_t)c.padded_vocab_size;
+    size_t bt = checked_mul((size_t)B, (size_t)T), C = (size_t)c.channels, L = (size_t)c.num_layers;
+    size_t bnh_tt = checked_mul(checked_mul(bt, (size_t)c.num_heads), (size_t)T);
+    size_t l_bnh_tt = checked_mul(L, bnh_tt), Vp = (size_t)c.padded_vocab_size;
+    size_t btc = checked_mul(bt, C), l_btc = checked_mul(L, btc);
     const size_t sizes[NUM_ACTIVATION_TENSORS] = {
-        bt * C, L * bt * C, L * bt, L * bt,
-        L * bt * LLM_QKV_FACTOR * C, L * bt * C, L * bnh_tt, L * bnh_tt,
-        L * bt * C, L * bt * C, L * bt * C, L * bt, L * bt,
-        L * bt * LLM_MLP_EXPANSION * C, L * bt * LLM_MLP_EXPANSION * C,
-        L * bt * C, L * bt * C, bt * C, bt, bt, bt * Vp, bt * Vp, bt
+        btc, l_btc, checked_mul(L, bt), checked_mul(L, bt),
+        checked_mul(l_btc, LLM_QKV_FACTOR), l_btc, l_bnh_tt, l_bnh_tt,
+        l_btc, l_btc, l_btc, checked_mul(L, bt), checked_mul(L, bt),
+        checked_mul(l_btc, LLM_MLP_EXPANSION), checked_mul(l_btc, LLM_MLP_EXPANSION),
+        l_btc, l_btc, btc, bt, bt, checked_mul(bt, Vp), checked_mul(bt, Vp), bt
     };
     memcpy(act_sizes, sizes, sizeof(sizes));
     return sum_sizes(act_sizes, NUM_ACTIVATION_TENSORS);
@@ -85,13 +95,14 @@ float *tensor_alloc_acts(ActivationTensors *a, const size_t act_sizes[NUM_ACTIVA
 
 float *tensor_alloc_grad_acts(GradActivationTensors *g, GPT2Config c,
                               int B, int T, size_t *out_total) {
-    size_t bt = (size_t)B * (size_t)T, C = (size_t)c.channels;
-    size_t bnh_tt = (size_t)B * (size_t)c.num_heads * (size_t)T * (size_t)T;
+    size_t bt = checked_mul((size_t)B, (size_t)T), C = (size_t)c.channels;
+    size_t btc = checked_mul(bt, C);
+    size_t bnh_tt = checked_mul(checked_mul(bt, (size_t)c.num_heads), (size_t)T);
     size_t Vp = (size_t)c.padded_vocab_size;
     const size_t sizes[NUM_GRAD_ACT_TENSORS] = {
-        bt * C, bt * C, bt * C, bt * LLM_QKV_FACTOR * C, bt * C,
-        bt * C, bt * C, bt * LLM_MLP_EXPANSION * C, bt * LLM_MLP_EXPANSION * C, bt * C,
-        bt * C, bnh_tt, bnh_tt, bt * C, bt * Vp, bt
+        btc, btc, btc, checked_mul(btc, LLM_QKV_FACTOR), btc,
+        btc, btc, checked_mul(btc, LLM_MLP_EXPANSION), checked_mul(btc, LLM_MLP_EXPANSION), btc,
+        btc, bnh_tt, bnh_tt, btc, checked_mul(bt, Vp), bt
     };
     float **ptrs[NUM_GRAD_ACT_TENSORS] = {
         &g->dresidual_in, &g->dresidual2, &g->dln1, &g->dqkv, &g->datty,

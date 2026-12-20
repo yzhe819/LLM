@@ -84,6 +84,8 @@ static void test_dataloader_raw_and_error_handling(void) {
     TEST_ASSERT_EQUAL_INT(-1, dataloader_init(NULL, SHARD_FILE, 2, 4));
     TEST_ASSERT_EQUAL_INT(-1, dataloader_init(&dl, NULL, 2, 4));
     TEST_ASSERT_EQUAL_INT(-1, dataloader_init(&dl, SHARD_FILE, LLM_MAX_ALLOWED_BATCH + 1, 4));
+    TEST_ASSERT_EQUAL_INT(-1, dataloader_init(&dl, SHARD_FILE, 65536, 65536)); /* B*T > INT_MAX */
+    dataloader_next_batch(NULL);
     TEST_ASSERT_EQUAL_INT(-1, dataloader_init(&dl, "build/no_such_shard.bin", 2, 4));
     fp = FOPEN_CHECK(BAD_FILE, "wb"); fclose(fp);
     TEST_ASSERT_EQUAL_INT(-1, dataloader_init(&dl, BAD_FILE, 2, 4));

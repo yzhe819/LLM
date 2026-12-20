@@ -3,6 +3,7 @@
 #include "utils.h"
 
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,7 +108,8 @@ int gpt2_forward(GPT2 *model, const int *inputs, const int *targets, int B, int 
     int V = model->config.vocab_size, Vp = model->config.padded_vocab_size;
     int L = model->config.num_layers, NH = model->config.num_heads;
     int C = model->config.channels, maxT = model->config.max_seq_len;
-    if (B <= 0 || B > LLM_MAX_ALLOWED_BATCH || T <= 0 || T > maxT) {
+    if (B <= 0 || B > LLM_MAX_ALLOWED_BATCH || T <= 0 || T > maxT ||
+        B > INT_MAX / T || B > INT_MAX / NH) {
         fprintf(stderr, "[ERROR] Invalid forward shape B=%d, T=%d (maxT=%d)\n", B, T, maxT);
         return -1;
     }

@@ -198,11 +198,18 @@ class TestToolsAndSecurity(unittest.TestCase):
                 fmap["direct.bin"] = fp.read()
 
             class FakeResp(io.BytesIO):
-                def __init__(self, data: bytes):
+                def __init__(self, data: bytes, final_url: str = "https://example.test/ok"):
                     super().__init__(data)
                     self.headers = {"Content-Length": str(len(data))}
+                    self._url = final_url
+                def geturl(self): return self._url
                 def __enter__(self): return self
                 def __exit__(self, *a): self.close()
+
+            with mock.patch.object(import_online_model.urllib.request, "urlopen",
+                                   return_value=FakeResp(b"x", "ftp://evil.test/x")):
+                with self.assertRaises(ValueError):
+                    import_online_model.download_file("https://example.test/r", os.path.join(tmp, "r"))
 
             def fake_open(req, timeout=60):
                 url = req.full_url if hasattr(req, "full_url") else str(req)

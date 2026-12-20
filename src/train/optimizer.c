@@ -61,6 +61,7 @@ void optimizer_adamw_step(GPT2 *model, float learning_rate,
 
     float bc1 = 1.0f - powf(beta1, (float)step);
     float bc2 = 1.0f - powf(beta2, (float)step);
+    if (bc1 <= 0.0f || bc2 <= 0.0f) return;
     float *p = model->params_memory, *m_buf = model->m_memory, *v_buf = model->v_memory;
     const float *g = model->grads_memory;
 

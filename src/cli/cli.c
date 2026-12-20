@@ -6,6 +6,7 @@
 /* CLI parser delegating shared keys to config_set_kv() (single source of truth). */
 
 void cli_set_defaults(CLIOptions *opts) {
+    if (!opts) return;
     memset(opts, 0, sizeof(CLIOptions));
     opts->mode = MODE_TRAIN;
     config_init_defaults(&opts->model_cfg, &opts->train_cfg, &opts->sample_cfg, &opts->paths);

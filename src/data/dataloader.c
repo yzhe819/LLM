@@ -4,6 +4,7 @@
 #include "utils.h"
 
 #include <glob.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -107,7 +108,7 @@ int dataloader_init(DataLoader *dl, const char *pattern, int B, int T) {
     if (!dl) return -1;
     memset(dl, 0, sizeof(DataLoader));
     if (!pattern || !pattern[0] || B <= 0 || B > LLM_MAX_ALLOWED_BATCH ||
-        T <= 0 || T > LLM_MAX_ALLOWED_SEQ_LEN) {
+        T <= 0 || T > LLM_MAX_ALLOWED_SEQ_LEN || B > INT_MAX / T) {
         fprintf(stderr, "[ERROR] Invalid DataLoader arguments.\n");
         return -1;
     }
@@ -194,6 +195,7 @@ void dataloader_seek(DataLoader *dl, size_t token_pos) {
 }
 
 void dataloader_next_batch(DataLoader *dl) {
+    if (!dl || dl->num_batches == 0) return;
     size_t bt = (size_t)dl->batch_size * (size_t)dl->seq_len;
     if (dl->shuffle) {
         size_t bidx = dl->current_pos / bt, epoch = bidx / dl->num_batches;
